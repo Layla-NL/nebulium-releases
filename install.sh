@@ -5,6 +5,8 @@
 #   sudo bash install.sh --claim nbi_… --handoff KEY [--relay-only]   (the command the Nebulium app gives: no domain,
 #        no pairing code; --relay-only: never ports 80 and 443, the relay only)
 #   sudo bash install.sh --uninstall [--purge]
+#   --no-browser: leave out what the Agents' browser needs from the system (below)
+#   --no-desktop: leave out what an Agent's own desktop needs (below)
 #
 # With no bundle it downloads the current release (nebulium.ai, GitHub as the fallback). It also runs from an unpacked
 # bundle (it sits beside app/ and node/), or with one given:
@@ -13,8 +15,18 @@
 # What it does, and nothing else: installs bubblewrap and socat (the sandbox bots run in), makes a system user, puts
 # the bundle in /opt/<name>, keeps data in /var/lib/<name>, writes one systemd unit, starts it, and prints a pairing
 # code. It never touches another service, a firewall, or ports it was not given, and it refuses a name whose user,
-# folders or unit already exist and are not its own. Running it again upgrades in place: the data and the options
-# given before are kept, and a version that does not start is replaced by the one that ran.
+# folders or unit already exist and are not its own. For the Agents' browser (unless --no-browser) it also installs
+# Chrome's system libraries and fonts with apt and puts a root-owned Chrome for Testing in /opt/<name>/browser (pinned
+# by SHA-256; from dl.nebulium.ai, else npmmirror, else Google), with the AppArmor rule that lets that one Chrome use its
+# sandbox on Ubuntu 23.10 and later; the home fetches its browser engine itself. For an Agent's own desktop (unless
+# --no-desktop) it puts a pinned podman of the home's own in /opt/<name>/podman and gives the home's user subordinate
+# ids and a user manager with cgroup delegation; the home downloads the desktop image itself. None of that stops an
+# installation.
+# With the sandbox on (the default) it also writes <name>-host-admin.service: a root helper that runs, one at a time,
+# the commands the owner approved on her own device for an Agent to run as administrator (nebulium/hands/host/helper.ts;
+# every request and its exit code in /var/log/<name>-host-admin.log). It runs nothing while the Agents' sandbox is off.
+# Running it again upgrades in place: the data and the options given before are kept, and a version that does not
+# start is replaced by the one that ran.
 #
 # --claim (the account mode): made to be pasted whole into a VPS provider's "startup script" / "user data" field and
 # run unattended as root at first boot, with no terminal. It waits for the network, installs, and leaves the code and
@@ -33,9 +45,12 @@ BUNDLE="${NEB_BUNDLE_URL:-}"
 SHA256=""
 SANDBOX=""
 UNINSTALL=0
+HOST_PREP=0
 PURGE=0
 PAIR=1
 RELAY_ONLY=""
+BROWSER=""
+DESKTOP=""
 CLAIM=""
 HANDOFF=""
 ACCOUNT_URL="${NEB_ACCOUNT_URL:-https://account.nebulium.ai}"
@@ -48,6 +63,12 @@ RELEASE_LIST="${NEB_RELEASE_LIST:-https://nebulium.ai/runtime/latest.txt}"
 RELEASE_LIST_FALLBACK="${NEB_RELEASE_LIST_FALLBACK:-https://raw.githubusercontent.com/Layla-NL/nebulium-releases/main/latest.txt}"
 DOWNLOAD_BASE="${NEB_DOWNLOAD_BASE:-https://dl.nebulium.ai/runtime}"
 DOWNLOAD_FALLBACK="${NEB_DOWNLOAD_FALLBACK:-https://github.com/Layla-NL/nebulium-releases/releases/download}"
+# The Agents' browser: Chrome for Testing as server/browser/chrome/install.ts pins it (nebulium/hands/install-browser.test.ts
+# keeps the two the same), from our mirror first, then npmmirror (fast in mainland China), then Google.
+CHROME_VERSION=153.0.8010.47
+CHROME_PIN_x64="linux64 195709628 89778cbf7a852726b6f51649b2586b894c00737e81f8031733721560d21bbea7"
+CHROME_PIN_arm64="linux-arm64 195919275 ef3d2fea85e675ba8e9a7894c0be4595e5130659a9ac95e04c6064ed09f411da"
+BROWSER_MIRROR="${NEB_BROWSER_MIRROR:-https://dl.nebulium.ai/browser}"
 
 die() { echo "install.sh: $*" >&2; exit 1; }
 say() { echo "==> $*"; }
@@ -66,6 +87,273 @@ apt_install() {
 # A failing step and what the app is to say about it.
 step() { STEP="$1"; PROBLEM="${2:-internal}"; }
 
+# >>> browser-host (nebulium/hands/install-browser.test.ts runs this block alone, with a stand-in apt)
+# The system packages the Agents' browser needs (nebulium/hands/host-packages.ts BROWSER_HOST_PACKAGES, the test keeps
+# the two the same): Chrome's libraries and fonts, and unzip. Each entry is the names to try in order (Ubuntu 24.04 and
+# Debian 13 renamed some with t64). It is also all that --host-prep ever installs.
+BROWSER_PACKAGES=(
+  "libnss3" "libglib2.0-0t64 libglib2.0-0" "libatk1.0-0t64 libatk1.0-0" "libatk-bridge2.0-0t64 libatk-bridge2.0-0"
+  "libatspi2.0-0t64 libatspi2.0-0" "libdbus-1-3" "libx11-6" "libxcb1" "libxcomposite1" "libxdamage1" "libxext6"
+  "libxfixes3" "libxrandr2" "libxkbcommon0" "libgbm1" "libasound2t64 libasound2" "libexpat1"
+  "fonts-liberation" "fonts-noto-color-emoji" "fonts-noto-cjk" "libcups2t64 libcups2" "libcairo2" "libpango-1.0-0" "unzip"
+)
+BROWSER_PACKAGES_FAILED=""
+APT_READ=0
+# The package lists, read once per run (a new machine's can be old); going on with old ones when that fails.
+apt_lists_read() {
+  [ "$APT_READ" = 1 ] && return 0
+  APT_READ=1
+  say "reading the package lists"
+  LC_ALL=C apt-get -o DPkg::Lock::Timeout=600 update -qq || echo "install.sh: apt-get update did not finish; going on with the lists this server has" >&2
+}
+# Reads the package lists first (a new machine's can be old), picks for each entry the first name apt knows, and
+# installs them together, or one at a time when together fails. What apt says goes to the log; nothing is hidden.
+# No pipeline here ends in a test that stops reading early: under pipefail that turns a found name into a missing one.
+browser_libraries() {
+  BROWSER_PACKAGES_FAILED=""
+  command -v apt-get >/dev/null 2>&1 || { echo "install.sh: no apt here: install Chrome's libraries with this system's package manager" >&2; return 1; }
+  apt_lists_read
+  local wanted="" unknown="" entry name found
+  for entry in "${BROWSER_PACKAGES[@]}"; do
+    found=""
+    for name in $entry; do
+      if LC_ALL=C apt-cache show "$name" >/dev/null 2>&1; then found="$name"; break; fi
+    done
+    if [ -n "$found" ]; then wanted="$wanted $found"; else unknown="$unknown $entry"; fi
+  done
+  [ -z "$unknown" ] || echo "install.sh: apt knows none of these names here:$unknown" >&2
+  [ -n "$wanted" ] || { BROWSER_PACKAGES_FAILED="${unknown# }"; return 1; }
+  say "installing the browser's system packages:$wanted"
+  # shellcheck disable=SC2086 # the names are words of our own list
+  if LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq $wanted; then
+    BROWSER_PACKAGES_FAILED="${unknown# }"
+    [ -z "$unknown" ]
+    return
+  fi
+  echo "install.sh: installing them together failed (apt said why above); trying one at a time" >&2
+  local failed="$unknown"
+  for name in $wanted; do
+    LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq "$name" || failed="$failed $name"
+  done
+  BROWSER_PACKAGES_FAILED="${failed# }"
+  [ -z "$failed" ]
+}
+# The libraries a program still cannot load, by name, on one line (empty: none).
+browser_missing_libraries() {
+  [ -x "$1" ] || return 0
+  local listed
+  listed="$(LC_ALL=C ldd "$1" 2>/dev/null || true)"
+  awk '/=> not found/ { printf "%s%s", sep, $1; sep = " " }' <<<"$listed"
+}
+# What runs the Agent's own desktop (the base's Local VM) as the home's user, rootless: a pinned podman of our own
+# (podman-static, nebulium/hands/desktop-image.ts PODMAN_STATIC keeps the same pins) in <prefix>/podman for the home
+# alone (the system's podman, if any, is not touched), uidmap and dbus-user-session from apt, subordinate ids, a user
+# manager kept running (lingering) with memory, pids and cpu delegated to it, and on Ubuntu 23.10+ an AppArmor rule
+# for that one podman. It is also all that --host-prep's desktop-host does.
+DESKTOP_PODMAN_VERSION=5.8.11
+DESKTOP_PODMAN_x64="podman-linux-amd64.tar.gz 34395765 52803062a9669ac11c2ab4666bc9ec84c53b940e0228c8a651ecf9926ec16486"
+DESKTOP_PODMAN_arm64="podman-linux-arm64.tar.gz 31366062 22cc129e8dc29d0c6b27fe546beb1819d5af7b7f31de94f141c9c8fe74bff5ea"
+DESKTOP_MIRROR="${NEB_DESKTOP_MIRROR:-https://dl.nebulium.ai}"
+DESKTOP_PACKAGES=(uidmap dbus-user-session)
+DESKTOP_FAILED=""
+desktop_podman() { # prefix: the pinned podman in <prefix>/podman, and its containers.conf
+  local prefix="$1" asset bytes sha arch work url home="$1/podman"
+  case "$(uname -m)" in x86_64|amd64) arch=x64 ;; aarch64|arm64) arch=arm64 ;; *) return 1 ;; esac
+  if [ "$arch" = x64 ]; then read -r asset bytes sha <<<"$DESKTOP_PODMAN_x64"; else read -r asset bytes sha <<<"$DESKTOP_PODMAN_arm64"; fi
+  if [ "$(cat "$home/.sha256" 2>/dev/null)" != "$sha" ] || [ ! -x "$home/usr/local/bin/podman" ]; then
+    work="$(mktemp -d "$prefix/.podman.XXXXXX")" || return 1
+    for url in "$DESKTOP_MIRROR/desktop/podman/$DESKTOP_PODMAN_VERSION/$asset" \
+               "https://github.com/mgoltzsche/podman-static/releases/download/v$DESKTOP_PODMAN_VERSION/$asset"; do
+      rm -f "$work/podman.tar.gz"
+      curl -fsSL --retry 2 --connect-timeout 20 --speed-limit 51200 --speed-time 60 -o "$work/podman.tar.gz" "$url" 2>/dev/null || continue
+      [ "$(wc -c < "$work/podman.tar.gz" | tr -d ' ')" = "$bytes" ] || continue
+      echo "$sha  $work/podman.tar.gz" | sha256sum -c - >/dev/null 2>&1 && break
+      rm -f "$work/podman.tar.gz"
+    done
+    [ -f "$work/podman.tar.gz" ] || { rm -rf "$work"; echo "install.sh: podman could not be downloaded from any source" >&2; return 1; }
+    if ! tar -xzf "$work/podman.tar.gz" -C "$work" --no-same-owner || [ ! -x "$work/${asset%.tar.gz}/usr/local/bin/podman" ]; then rm -rf "$work"; return 1; fi
+    printf '%s\n' "$sha" > "$work/${asset%.tar.gz}/.sha256"
+    chown -R root:root "$work/${asset%.tar.gz}" && chmod -R go-w "$work/${asset%.tar.gz}" && rm -rf "$home" && mv "$work/${asset%.tar.gz}" "$home" || { rm -rf "$work"; return 1; }
+    rm -rf "$work"
+  fi
+  # The home's podman finds its helpers and runtime here, and leaves cgroups to the user's own manager.
+  printf '%s\n' "# Written by the Nebulium installer for the home's own podman." "[containers]" \
+    "seccomp_profile = \"$home/etc/containers/seccomp.json\"" "[engine]" "cgroup_manager = \"systemd\"" \
+    "helper_binaries_dir = [\"$home/usr/local/lib/podman\", \"$home/usr/local/bin\", \"$home/usr/local/libexec/podman\"]" \
+    "conmon_path = [\"$home/usr/local/lib/podman/conmon\"]" "runtime = \"runc\"" "[engine.runtimes]" "runc = [\"$home/usr/local/bin/runc\"]" "crun = [\"$home/usr/local/bin/crun\"]" \
+    "[network]" "default_rootless_network_cmd = \"pasta\"" > "$home/containers.conf" && chmod 644 "$home/containers.conf" || return 1
+  # What the home runs as `podman` (its unit's PATH finds this first): this podman, with its settings and its user's
+  # runtime folder, which a system service is not given (without it podman does not answer, and Docker would be taken).
+  mkdir -p "$home/bin" && printf '%s\n' "#!/bin/sh" "# Written by the Nebulium installer: the home's own podman." \
+    ': "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"' "export XDG_RUNTIME_DIR" \
+    "export CONTAINERS_CONF=\"\${CONTAINERS_CONF:-$home/containers.conf}\"" \
+    "exec \"$home/usr/local/bin/podman\" \"\$@\"" > "$home/bin/podman" && chmod 755 "$home/bin/podman"
+}
+desktop_subids() { # user: subordinate ids for the user's containers, in a range no one else has
+  local user="$1" start uids="${SUBUID_FILE:-/etc/subuid}" gids="${SUBGID_FILE:-/etc/subgid}"
+  if grep -q "^$user:" "$uids" 2>/dev/null && grep -q "^$user:" "$gids" 2>/dev/null; then return 0; fi
+  start="$(awk -F: '{ end = $2 + $3; if (end > most) most = end } END { print most + 0 }' "$uids" "$gids" 2>/dev/null || echo 0)"
+  [ "${start:-0}" -ge 100000 ] || start=100000
+  if [ -z "${SUBUID_FILE:-}" ] && usermod --add-subuids "$start-$((start + 65535))" --add-subgids "$start-$((start + 65535))" "$user" 2>/dev/null; then return 0; fi
+  grep -q "^$user:" "$uids" 2>/dev/null || echo "$user:$start:65536" >> "$uids"
+  grep -q "^$user:" "$gids" 2>/dev/null || echo "$user:$start:65536" >> "$gids"
+}
+desktop_user_manager() { # user: a user manager kept running, with the cgroup controllers a desktop's limits need
+  local user="$1" uid dropin
+  uid="$(id -u "$user")" || return 1
+  dropin="/etc/systemd/system/user@$uid.service.d/nebulium-delegate.conf"
+  if [ ! -f "$dropin" ]; then
+    mkdir -p "$(dirname "$dropin")" && printf '%s\n' "# Written by the Nebulium installer: the home's desktops are limited by these." "[Service]" "Delegate=cpu cpuset io memory pids" > "$dropin" || return 1
+    systemctl daemon-reload || true
+    if systemctl is-active --quiet "user@$uid.service"; then systemctl restart "user@$uid.service" || true; fi
+  fi
+  loginctl enable-linger "$user" || return 1
+  local tries=0
+  until [ -S "/run/user/$uid/bus" ] || [ "$tries" -ge 20 ]; do sleep 1; tries=$((tries + 1)); done
+  [ -S "/run/user/$uid/bus" ] || { echo "install.sh: the user manager of $user has no bus (dbus-user-session missing?)" >&2; return 1; }
+}
+desktop_sandbox_rule() { # prefix name: Ubuntu 23.10+ lets that one podman make its user namespace
+  [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ] || return 0
+  command -v apparmor_parser >/dev/null 2>&1 || return 1
+  local file="/etc/apparmor.d/nebulium-podman-$2"
+  printf '%s\n' "# Written by the Nebulium installer: lets its own podman make a user namespace." "abi <abi/4.0>," "include <tunables/global>" "" \
+    "profile nebulium-podman-$2 $1/podman/usr/local/bin/podman flags=(unconfined) {" "  userns," "}" > "$file" || return 1
+  apparmor_parser -r "$file" >/dev/null 2>&1 || { rm -f "$file"; return 1; }
+}
+desktop_user_config() { # user prefix: the user's own containers settings, beside a system that may have none
+  # (podman-static's README puts its policy.json in /etc/containers; the system's is not ours to write). Rootless podman
+  # reads ~/.config/containers first, for every load, pull and run. A file the user put there is kept.
+  local user="$1" prefix="$2" home folder
+  home="$(getent passwd "$user" | cut -d: -f6)"
+  [ -n "$home" ] && [ -d "$home" ] || return 1
+  folder="$home/.config/containers"
+  install -d -o "$user" -g "$(id -gn "$user")" -m 700 "$home/.config" "$folder" || return 1
+  if [ ! -e "$folder/policy.json" ]; then
+    # The home loads only images it has checked against their pins itself (nebulium/hands/desktop-image.ts) and pulls
+    # none: no signature is there to check, as in the policy podman-static ships.
+    if [ -f "$prefix/podman/etc/containers/policy.json" ]; then cp "$prefix/podman/etc/containers/policy.json" "$folder/policy.json" || return 1
+    else printf '%s\n' '{ "default": [{ "type": "insecureAcceptAnything" }] }' > "$folder/policy.json" || return 1; fi
+  fi
+  # No registry to search a short name in: a name the base gives is always whole (localhost/…).
+  [ -e "$folder/registries.conf" ] || printf '%s\n' "# Written by the Nebulium installer." "unqualified-search-registries = []" > "$folder/registries.conf" || return 1
+  chown "$user:$(id -gn "$user")" "$folder/policy.json" "$folder/registries.conf" && chmod 644 "$folder/policy.json" "$folder/registries.conf"
+}
+desktop_self_check() { # user prefix: as the runtime will, through the wrapper with only what the unit gives it, from /:
+  # the runtime answers; an image loads (the policy, the storage); a container runs under the base's own flags (runc,
+  # the user namespace, pasta for its port), on a root of one static program podman-static brings; and its memory and
+  # process caps are really in its cgroup. What fails is added to DESKTOP_FAILED as check-info, check-load, check-run or
+  # check-limits, with podman's own words in the log.
+  local user="$1" prefix="$2" uid home work arch
+  uid="$(id -u "$user")" || return 1
+  home="$(getent passwd "$user" | cut -d: -f6)"
+  as_home() { (cd / && runuser -u "$user" -- env -u XDG_RUNTIME_DIR HOME="$home" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$prefix/podman/bin/podman" "$@"); }
+  if ! as_home info --format '{{.Host.CgroupManager}} {{.Host.CgroupControllers}}'; then DESKTOP_FAILED="$DESKTOP_FAILED check-info"; return 1; fi
+  work="$(mktemp -d /tmp/nebulium-desktop-check.XXXXXX)" || return 1
+  case "$(uname -m)" in aarch64|arm64) arch=arm64 ;; *) arch=amd64 ;; esac
+  desktop_check_image "$work" "$arch" || { rm -rf "$work"; return 1; }
+  mkdir -p "$work/root/proc" "$work/root/dev" "$work/root/sys" "$work/root/etc" "$work/root/tmp" "$work/root/run"
+  printf 'root:x:0:0:root:/:/catatonit\n' > "$work/root/etc/passwd"; printf 'root:x:0:\n' > "$work/root/etc/group"
+  cp "$prefix/podman/usr/local/lib/podman/catatonit" "$work/root/catatonit" 2>/dev/null || true
+  chown -R "$user:" "$work"; chmod 755 "$work"
+  if as_home load -i "$work/check.tar"; then as_home rmi localhost/nebulium-check:1 >/dev/null || true
+  else DESKTOP_FAILED="$DESKTOP_FAILED check-load"; fi
+  local name="nebulium-check-$$" group memory pids old
+  # A check container an earlier run left behind (one whose start failed after it was made) goes first.
+  for old in $(as_home ps -a --filter name=^nebulium-check- --format '{{.Names}}' 2>/dev/null); do as_home rm -f -t 0 "$old" >/dev/null 2>&1 || true; done
+  # catatonit -P waits, so the caps can be read off the running container before it is removed.
+  if [ ! -x "$work/root/catatonit" ] || ! as_home run -d --name "$name" --userns keep-id:uid=1000,gid=1000 --user 0:0 \
+      --memory 64m --memory-swap 64m --pids-limit 64 --cap-drop ALL --cap-add SETUID --cap-add SETGID -p 127.0.0.1::6901 --rootfs "$work/root" /catatonit -P; then
+    DESKTOP_FAILED="$DESKTOP_FAILED check-run"
+  else
+    group="$(as_home inspect --format '{{.State.CgroupPath}}' "$name" 2>/dev/null || true)"
+    memory="$(cat "${CGROUP_ROOT:-/sys/fs/cgroup}$group/memory.max" 2>/dev/null || cat "${CGROUP_ROOT:-/sys/fs/cgroup}$group/container/memory.max" 2>/dev/null || echo none)"
+    pids="$(cat "${CGROUP_ROOT:-/sys/fs/cgroup}$group/pids.max" 2>/dev/null || cat "${CGROUP_ROOT:-/sys/fs/cgroup}$group/container/pids.max" 2>/dev/null || echo none)"
+    if [ "$memory" = 67108864 ] && [ "$pids" = 64 ]; then say "the desktop's caps hold (memory.max $memory, pids.max $pids)"
+    else echo "install.sh: the container's caps are not in its cgroup (${group:-no cgroup}: memory.max $memory, pids.max $pids)" >&2; DESKTOP_FAILED="$DESKTOP_FAILED check-limits"; fi
+  fi
+  # Removed whether it ran or not: a start that fails can still leave the container made.
+  as_home rm -f -t 0 "$name" >/dev/null 2>&1 || true
+  rm -rf "$work"
+  [ -z "${DESKTOP_FAILED# }" ]
+}
+desktop_check_image() { # folder arch: the smallest image podman loads, a docker archive of one empty layer
+  local folder="$1" arch="$2" diff
+  tar -cf "$folder/layer.tar" -T /dev/null || return 1
+  diff="sha256:$(sha256sum "$folder/layer.tar" | cut -d' ' -f1)"
+  printf '{"architecture":"%s","os":"linux","config":{},"rootfs":{"type":"layers","diff_ids":["%s"]}}\n' "$arch" "$diff" > "$folder/config.json" || return 1
+  printf '[{"Config":"config.json","RepoTags":["localhost/nebulium-check:1"],"Layers":["layer.tar"]}]\n' > "$folder/manifest.json" || return 1
+  tar -cf "$folder/check.tar" -C "$folder" manifest.json config.json layer.tar
+}
+desktop_host_setup() { # user prefix name: each part on its own; what failed is in DESKTOP_FAILED
+  local user="$1" prefix="$2" name="$3"
+  DESKTOP_FAILED=""
+  if command -v apt-get >/dev/null 2>&1; then
+    apt_lists_read
+    LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq "${DESKTOP_PACKAGES[@]}" || DESKTOP_FAILED="$DESKTOP_FAILED packages"
+  else
+    DESKTOP_FAILED="$DESKTOP_FAILED packages"
+  fi
+  desktop_podman "$prefix" || DESKTOP_FAILED="$DESKTOP_FAILED podman"
+  desktop_user_config "$user" "$prefix" || DESKTOP_FAILED="$DESKTOP_FAILED config"
+  desktop_subids "$user" || DESKTOP_FAILED="$DESKTOP_FAILED subids"
+  desktop_user_manager "$user" || DESKTOP_FAILED="$DESKTOP_FAILED user-manager"
+  desktop_sandbox_rule "$prefix" "$name" || DESKTOP_FAILED="$DESKTOP_FAILED apparmor"
+  # The home's own user runs the runtime's own checks (this script may run in /root, where that user may not look).
+  [ -n "$DESKTOP_FAILED" ] || desktop_self_check "$user" "$prefix" || true
+  DESKTOP_FAILED="${DESKTOP_FAILED# }"
+  desktop_check_written "$name"
+  [ -z "$DESKTOP_FAILED" ]
+}
+# The checks' answer for the home (nebulium/hands/computer.ts), root's to write and the home's group's to read:
+# state=ok or failed, what failed, when.
+desktop_check_written() { # name
+  local file="${DESKTOP_CHECK_FILE:-}" tmp
+  [ -n "$file" ] && [ -d "$(dirname "$file")" ] || return 0
+  tmp="$(mktemp "$(dirname "$file")/.desktop-check.XXXXXX")" || return 0
+  printf 'state=%s\nfailed=%s\nat=%s\n' "$([ -z "$DESKTOP_FAILED" ] && echo ok || echo failed)" "$DESKTOP_FAILED" "$(date +%s)" > "$tmp" \
+    && chmod 640 "$tmp" && { chgrp "$1" "$tmp" 2>/dev/null || true; } && mv -f "$tmp" "$file" || rm -f "$tmp"
+}
+remove_desktop_host() { # name prefix: what desktop_host_setup set up for this home's user (the subordinate ids go with the user)
+  local name="$1" uid
+  uid="$(id -u "$name" 2>/dev/null || true)"
+  loginctl disable-linger "$name" >/dev/null 2>&1 || true
+  if [ -n "$uid" ]; then rm -f "/etc/systemd/system/user@$uid.service.d/nebulium-delegate.conf"; rmdir "/etc/systemd/system/user@$uid.service.d" 2>/dev/null || true; fi
+  if [ -f "/etc/apparmor.d/nebulium-podman-$name" ]; then apparmor_parser -R "/etc/apparmor.d/nebulium-podman-$name" >/dev/null 2>&1 || true; rm -f "/etc/apparmor.d/nebulium-podman-$name"; fi
+}
+# --host-prep: the root helper's one job, started by <name>-host-prep.path when the home writes its request file. The
+# request is one line, "browser-libraries <id>" or "desktop-host <id>" (the second only where the desktop was not
+# turned off); anything else is ignored. It names no package and no command: what is done is the lists and steps
+# above. The answer goes into a root-owned file the home's group may read.
+host_prep_run() {
+  local request="$1" result="$2" group="$3" chrome="$4" prefix="${5:-}" desktop="${6:-0}" line="" kind="" id="-" state="refused" missing="" failed="" tmp
+  if [ -f "$request" ] && [ ! -L "$request" ]; then line="$(head -c 200 -- "$request" 2>/dev/null | head -n 1)"; fi
+  case "$line" in
+    "browser-libraries "*) kind=browser; id="${line#browser-libraries }" ;;
+    "desktop-host "*) kind=desktop; id="${line#desktop-host }" ;;
+  esac
+  [ "$kind" != desktop ] || { [ "$desktop" = 1 ] && [ -n "$prefix" ]; } || kind=""
+  if [ -n "$kind" ] && [[ "$id" =~ ^[a-z0-9]{8,32}$ ]]; then
+    if [ "$kind" = browser ]; then
+      say "the home asked for the browser's system packages (request $id)"
+      if browser_libraries; then state=done; else state=failed; fi
+      failed="$BROWSER_PACKAGES_FAILED"
+      missing="$(browser_missing_libraries "$chrome")"
+      [ -z "$missing" ] || echo "install.sh: Chrome still lacks: $missing" >&2
+    else
+      say "the home asked to be set up for its desktop (request $id)"
+      if desktop_host_setup "$group" "$prefix" "$group"; then state=done; else state=failed; fi
+      failed="$DESKTOP_FAILED"
+    fi
+  else
+    id="-"
+    echo "install.sh: ignored a request that is not one this helper takes" >&2
+  fi
+  tmp="$(mktemp "$(dirname "$result")/.host-prep.XXXXXX")" || return 1
+  printf 'id=%s\nstate=%s\nat=%s\nmissing=%s\nfailed=%s\n' "$id" "$state" "$(date +%s)" "$missing" "$failed" > "$tmp" || { rm -f "$tmp"; return 1; }
+  chmod 640 "$tmp" && { chgrp "$group" "$tmp" 2>/dev/null || true; } && mv -f "$tmp" "$result"
+}
+# <<< browser-host
+
 set_reach() { [ "$REACH_SET" -eq 0 ] || die "choose one of --domain, --tailscale, --lan, --public-url, --local-only, --claim"; REACH_SET=1; REACH="$1"; REACH_ARG="${2:-}"; }
 
 while [ $# -gt 0 ]; do
@@ -81,14 +369,19 @@ while [ $# -gt 0 ]; do
     --handoff) HANDOFF="${2:?--handoff needs the key}"; shift 2 ;;
     --account-url) ACCOUNT_URL="${2:?--account-url needs an address}"; shift 2 ;;
     --relay-only) RELAY_ONLY=1; shift ;;
+    --no-browser) BROWSER=0; shift ;;
+    --browser) BROWSER=1; shift ;;
+    --no-desktop) DESKTOP=0; shift ;;
+    --desktop) DESKTOP=1; shift ;;
     --bundle) BUNDLE="${2:?--bundle needs a file or an https address}"; shift 2 ;;
     --sha256) SHA256="${2:?--sha256 needs a value}"; shift 2 ;;
     --no-sandbox) SANDBOX=0; shift ;;
     --sandbox) SANDBOX=1; shift ;;
     --no-pair) PAIR=0; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
+    --host-prep) HOST_PREP=1; shift ;;
     --purge) PURGE=1; shift ;;
-    -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option: $1 (see --help)" ;;
   esac
 done
@@ -130,21 +423,54 @@ ENV_DIR="/etc/$NAME"
 MANIFEST="$ENV_DIR/nebulium-install.conf"
 MANIFEST_MARK="# nebulium-install v1"
 APPARMOR_FILE="/etc/apparmor.d/nebulium-bwrap-$NAME"
+CHROME_APPARMOR_FILE="/etc/apparmor.d/nebulium-chrome-$NAME"
+# The root helper for the browser's system packages (browser_libraries): the home writes HOST_PREP_REQUEST, the path
+# unit starts the service, which runs this script's --host-prep and answers in the root-owned HOST_PREP_RESULT.
+HOST_PREP_UNIT="$NAME-host-prep"
+HOST_PREP_REQUEST="$DATA/host-prep/request"
+HOST_PREP_RESULT="$ENV_DIR/host-prep.result"
+DESKTOP_CHECK_FILE="$ENV_DIR/desktop-check"
+remove_host_prep() {
+  systemctl disable --now "$HOST_PREP_UNIT.path" >/dev/null 2>&1 || true
+  rm -f "/etc/systemd/system/$HOST_PREP_UNIT.path" "/etc/systemd/system/$HOST_PREP_UNIT.service" "$HOST_PREP_RESULT" "$DESKTOP_CHECK_FILE"
+}
+# The root helper for commands the owner approves on her own device, one by one, to run as administrator
+# (nebulium/hands/host/helper.ts): a service of its own, root with the home's group, its socket and key in
+# /run/$NAME-host-admin (0750 root:$NAME), its audit log root's alone. Only with the sandbox on.
+HOST_ADMIN_UNIT="$NAME-host-admin"
+HOST_ADMIN_LOG="/var/log/$NAME-host-admin.log"
+remove_host_admin() {
+  systemctl disable --now "$HOST_ADMIN_UNIT.service" >/dev/null 2>&1 || true
+  rm -f "/etc/systemd/system/$HOST_ADMIN_UNIT.service"
+}
 
 ours() { [ -f "$MANIFEST" ] && [ ! -L "$MANIFEST" ] && [ "$(stat -c %u "$MANIFEST")" = 0 ] && [ "$(sed -n 1p "$MANIFEST")" = "$MANIFEST_MARK" ]; }
 manifest_value() { sed -n "s/^$1=//p" "$MANIFEST" 2>/dev/null | head -n 1; }
+
+if [ "$HOST_PREP" -eq 1 ]; then
+  ours || die "no Nebulium home named '$NAME' was installed by this installer"
+  HOST_CHROME=""
+  for candidate in "$PREFIX"/browser/chrome-*/chrome-*/chrome; do [ -x "$candidate" ] && HOST_CHROME="$candidate" && break; done
+  host_prep_run "$HOST_PREP_REQUEST" "$HOST_PREP_RESULT" "$NAME" "$HOST_CHROME" "$PREFIX" "$(manifest_value DESKTOP)" || echo "install.sh: the helper could not write its answer" >&2
+  exit 0
+fi
 
 if [ "$UNINSTALL" -eq 1 ]; then
   ours || die "no Nebulium home named '$NAME' was installed by this installer; nothing was removed"
   say "stopping $UNIT"
   systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
   rm -f "$UNIT_FILE"
+  remove_host_prep
+  remove_host_admin
+  remove_desktop_host "$NAME" "$PREFIX"
   systemctl daemon-reload
   rm -rf "$PREFIX"
+  # The browser in /opt/$NAME went with it, so its sandbox rule goes too.
+  if [ -f "$CHROME_APPARMOR_FILE" ]; then apparmor_parser -R "$CHROME_APPARMOR_FILE" >/dev/null 2>&1 || true; rm -f "$CHROME_APPARMOR_FILE"; fi
   if [ "$PURGE" -eq 1 ]; then
     if [ -f "$APPARMOR_FILE" ]; then apparmor_parser -R "$APPARMOR_FILE" >/dev/null 2>&1 || true; rm -f "$APPARMOR_FILE"; fi
     rm -rf "$DATA" "$ENV_DIR"
-    rm -f "/var/log/$NAME-install.log"
+    rm -f "/var/log/$NAME-install.log" "$HOST_ADMIN_LOG"
     if id "$NAME" >/dev/null 2>&1; then userdel "$NAME" >/dev/null 2>&1 || true; fi
     say "removed $NAME, its data and its user"
   else
@@ -169,15 +495,21 @@ if [ "$EXISTING" -eq 1 ]; then
   [ -n "$PORT" ] || PORT="$(manifest_value PORT)"
   [ -n "$SANDBOX" ] || SANDBOX="$(manifest_value SANDBOX)"
   [ -n "$RELAY_ONLY" ] || RELAY_ONLY="$(manifest_value RELAY_ONLY)"
+  [ -n "$BROWSER" ] || BROWSER="$(manifest_value BROWSER)"
+  [ -n "$DESKTOP" ] || DESKTOP="$(manifest_value DESKTOP)"
   if [ "$REACH_SET" -eq 0 ]; then REACH="$(manifest_value REACH)"; REACH_ARG="$(manifest_value REACH_ARG)"; fi
 fi
 [ -n "$PORT" ] || PORT=8799
 [ -n "$SANDBOX" ] || SANDBOX=1
+[ -n "$BROWSER" ] || BROWSER=1
+[ -n "$DESKTOP" ] || DESKTOP=1
 [[ "$PORT" =~ ^[0-9]{1,5}$ ]] || die "--port must be a number"
 PORT=$((10#$PORT))
 [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65534 ] || die "--port must be between 1024 and 65534"
 WEBHOOK_PORT=$((PORT + 1))
 [ "$SANDBOX" = 0 ] || [ "$SANDBOX" = 1 ] || die "the saved sandbox setting is damaged; pass --sandbox or --no-sandbox"
+[ "$BROWSER" = 0 ] || [ "$BROWSER" = 1 ] || die "the saved browser setting is damaged; pass --browser or --no-browser"
+[ "$DESKTOP" = 0 ] || [ "$DESKTOP" = 1 ] || die "the saved desktop setting is damaged; pass --desktop or --no-desktop"
 # These two go into the unit's command line, so they are a bare host name and a bare https origin, nothing else.
 HOST_RE='^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$'
 case "$REACH" in
@@ -194,7 +526,7 @@ esac
 case "$(uname -m)" in
   x86_64|amd64) ARCH=x64 ;;
   aarch64|arm64) ARCH=arm64 ;;
-  *) die "unsupported processor: $(uname -m)" ;;
+  *) step prepare unsupported_system; die "unsupported processor: $(uname -m)" ;;
 esac
 
 # --- the bundle: beside this script, a file, or an address ---
@@ -220,8 +552,9 @@ rollback() {
   elif [ "$EXISTING" -eq 0 ]; then
     echo "install.sh: removing the half-made installation" >&2
     systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
-    rm -f "$UNIT_FILE"; systemctl daemon-reload || true
+    rm -f "$UNIT_FILE"; remove_host_prep; remove_desktop_host "$NAME" "$PREFIX"; systemctl daemon-reload || true
     rm -rf "${PREFIX:?}"
+    if [ -f "$CHROME_APPARMOR_FILE" ]; then apparmor_parser -R "$CHROME_APPARMOR_FILE" >/dev/null 2>&1 || true; rm -f "$CHROME_APPARMOR_FILE"; fi
   fi
 }
 finish() {
@@ -364,7 +697,10 @@ if [ "$EXISTING" -eq 0 ]; then
 fi
 install -d -o root -g root -m 755 "$PREFIX"
 install -d -o "$NAME" -g "$NAME" -m 700 "$DATA" "$DATA/data" "$DATA/home"
-[ -e "$ENV_DIR/runtime.env" ] || install -o root -g "$NAME" -m 640 /dev/null "$ENV_DIR/runtime.env"
+# Root's alone: systemd reads it as root before the home starts, and the root helpers read it as root. The Agents'
+# sandbox sees /etc read-only as the home's user, so a group it shares could read what is put here (a Key, say).
+[ -e "$ENV_DIR/runtime.env" ] || install -o root -g root -m 600 /dev/null "$ENV_DIR/runtime.env"
+chown root:root "$ENV_DIR/runtime.env" && chmod 600 "$ENV_DIR/runtime.env"
 
 # Some systems (Ubuntu 24.04 and later) stop an unprivileged program from making the namespaces bubblewrap needs
 # unless an AppArmor profile allows it. Only when bubblewrap really fails for this user, and no profile for it exists
@@ -386,6 +722,94 @@ PROFILE
   fi
   runuser -u "$NAME" -- bwrap --unshare-user --unshare-pid --ro-bind / / true >/dev/null 2>&1 \
     || die "bubblewrap cannot make a sandbox for the user $NAME on this server (its security policy forbids it). Allow it, or install with --no-sandbox, where bots run as the home's own user."
+fi
+
+# --- the Agents' browser: what only root can give it. Never stops the installation: the home's own status of its
+# browser says what is still missing, and running this again adds it. Each step checks itself (a function called
+# with || runs without set -e).
+if [ "$ARCH" = x64 ]; then read -r CHROME_PLATFORM CHROME_BYTES CHROME_SHA <<<"$CHROME_PIN_x64"; else read -r CHROME_PLATFORM CHROME_BYTES CHROME_SHA <<<"$CHROME_PIN_arm64"; fi
+BROWSER_DIR="$PREFIX/browser"
+CHROME_HOME="$BROWSER_DIR/chrome-$CHROME_VERSION-$CHROME_PLATFORM"
+CHROME_BIN="$CHROME_HOME/chrome-$CHROME_PLATFORM/chrome"
+fetch_chrome() {
+  local zip="$1" url
+  for url in "$BROWSER_MIRROR/chrome-for-testing/$CHROME_VERSION/$CHROME_PLATFORM/chrome-$CHROME_PLATFORM.zip" \
+             "https://cdn.npmmirror.com/binaries/chrome-for-testing/$CHROME_VERSION/$CHROME_PLATFORM/chrome-$CHROME_PLATFORM.zip" \
+             "https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/$CHROME_PLATFORM/chrome-$CHROME_PLATFORM.zip"; do
+    rm -f "$zip"
+    # A source slower than 50 kB/s for a minute is given up for the next one.
+    curl -fsSL --retry 2 --connect-timeout 20 --speed-limit 51200 --speed-time 60 -o "$zip" "$url" 2>/dev/null || continue
+    [ "$(stat -c %s "$zip" 2>/dev/null)" = "$CHROME_BYTES" ] || continue
+    echo "$CHROME_SHA  $zip" | sha256sum -c - >/dev/null 2>&1 && return 0
+  done
+  return 1
+}
+browser_chrome() {
+  if [ -x "$CHROME_BIN" ] && [ "$(cat "$CHROME_HOME/.sha256" 2>/dev/null)" = "$CHROME_SHA" ]; then return 0; fi
+  command -v unzip >/dev/null 2>&1 || { echo "install.sh: unzip is missing, so Chrome cannot be unpacked" >&2; return 1; }
+  install -d -o root -g root -m 755 "$BROWSER_DIR" || return 1
+  # The download (about 190 MB) and Chrome unpacked (about 390 MB) side by side on the same disk.
+  [ "$(df -Pk "$BROWSER_DIR" 2>/dev/null | awk 'NR == 2 { print $4 }')" -ge 819200 ] 2>/dev/null \
+    || { echo "install.sh: less than 800 MB free; Chrome is left out (run this again with more room)" >&2; return 1; }
+  local work
+  work="$(mktemp -d "$BROWSER_DIR/.work.XXXXXX")" || return 1
+  say "downloading Chrome for Testing $CHROME_VERSION for the Agents' browser (about 190 MB)"
+  if ! fetch_chrome "$work/chrome.zip"; then rm -rf "$work"; echo "install.sh: Chrome could not be downloaded from any source" >&2; return 1; fi
+  if ! unzip -q "$work/chrome.zip" -d "$work/unpacked" || [ ! -x "$work/unpacked/chrome-$CHROME_PLATFORM/chrome" ]; then rm -rf "$work"; return 1; fi
+  rm -f "$work/chrome.zip"
+  if ! { printf '%s\n' "$CHROME_SHA" > "$work/unpacked/.sha256" && chown -R root:root "$work/unpacked" && chmod -R go-w "$work/unpacked" \
+         && chmod 755 "$work/unpacked" && rm -rf "$CHROME_HOME" && mv "$work/unpacked" "$CHROME_HOME"; }; then rm -rf "$work"; return 1; fi
+  rm -rf "$work"
+}
+# Ubuntu 23.10 and later let an unprivileged program make the namespaces Chrome's sandbox needs only under an AppArmor
+# rule: this one names exactly the root-owned Chrome above (as server/browser/chrome/host-setup.ts describes).
+browser_sandbox_rule() {
+  [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ] || return 0
+  command -v apparmor_parser >/dev/null 2>&1 || return 1
+  printf '%s\n' "# Written by the Nebulium installer: lets its Chrome use its sandbox." "abi <abi/4.0>," "include <tunables/global>" "" \
+    "profile nebulium-chrome-$NAME $CHROME_BIN flags=(unconfined) {" "  userns," "}" > "$CHROME_APPARMOR_FILE" || return 1
+  apparmor_parser -r "$CHROME_APPARMOR_FILE" >/dev/null 2>&1 || { rm -f "$CHROME_APPARMOR_FILE"; return 1; }
+}
+CHROME_ENV=""
+if [ "$BROWSER" -eq 1 ]; then
+  say "preparing what the Agents' browser needs from this system"
+  browser_libraries || echo "install.sh: WARNING: not all of the browser's system packages were installed${BROWSER_PACKAGES_FAILED:+ ($BROWSER_PACKAGES_FAILED)}; apt said why above, and the home can ask for them again" >&2
+  if browser_chrome; then
+    browser_sandbox_rule || echo "install.sh: WARNING: the browser's sandbox rule could not be loaded; the home's browser status will say so" >&2
+    CHROME_ENV="Environment=OMB_CHROME_PATH=$CHROME_BIN"
+    BROWSER_MISSING="$(browser_missing_libraries "$CHROME_BIN")"
+    if [ -n "$BROWSER_MISSING" ]; then echo "install.sh: WARNING: Chrome still lacks these libraries: $BROWSER_MISSING" >&2; else say "Chrome has every library it needs"; fi
+  else
+    echo "install.sh: WARNING: Chrome was not put in place here; the home downloads one itself when it starts" >&2
+  fi
+else
+  # --no-browser: nor does the home fetch one by itself (it still can from the app).
+  CHROME_ENV="Environment=NEB_HANDS_AUTO=0"
+fi
+DESKTOP_ENV=""
+DESKTOP_UNIT=""
+if [ "$DESKTOP" -eq 1 ]; then
+  say "preparing what an Agent's own desktop needs from this system"
+  desktop_host_setup "$NAME" "$PREFIX" "$NAME" || echo "install.sh: WARNING: the desktop's setup is not complete here ($DESKTOP_FAILED); the home's status says so, and Prepare in the app asks again" >&2
+  RUN_UID="$(id -u "$NAME")"
+  # Always written: the helper may finish later what is missing now, and the home then finds it with no new unit.
+  DESKTOP_ENV="Environment=OMB_EXTRA_PATH=$PREFIX/podman/bin
+Environment=NEB_DESKTOP_PODMAN=$PREFIX/podman/bin/podman
+Environment=CONTAINERS_CONF=$PREFIX/podman/containers.conf
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$RUN_UID/bus
+Environment=NEB_HOST_PREP_DESKTOP=1
+Environment=NEB_DESKTOP_CHECK=$DESKTOP_CHECK_FILE"
+  DESKTOP_UNIT="After=user@$RUN_UID.service
+Wants=user@$RUN_UID.service"
+else
+  remove_desktop_host "$NAME" "$PREFIX"
+  rm -rf "${PREFIX:?}/podman"
+fi
+if [ "$BROWSER" -eq 1 ] || [ "$DESKTOP" -eq 1 ]; then
+  install -d -o "$NAME" -g "$NAME" -m 700 "$DATA/host-prep"
+  CHROME_ENV="$CHROME_ENV
+Environment=NEB_HOST_PREP_REQUEST=$HOST_PREP_REQUEST
+Environment=NEB_HOST_PREP_RESULT=$HOST_PREP_RESULT"
 fi
 
 # --- stage the new program beside the old one before anything stops ---
@@ -428,6 +852,57 @@ done
 cp "$SRC/VERSION" "$PREFIX/VERSION"
 cp "$SRC/install.sh" "$PREFIX/install.sh"
 chmod 755 "$PREFIX/install.sh"
+if [ "$BROWSER" -eq 1 ] || [ "$DESKTOP" -eq 1 ]; then
+  cat > "/etc/systemd/system/$HOST_PREP_UNIT.path" <<PATHUNIT
+[Unit]
+Description=Nebulium home ($NAME): its request for the browser's system packages
+
+[Path]
+PathChanged=$HOST_PREP_REQUEST
+Unit=$HOST_PREP_UNIT.service
+
+[Install]
+WantedBy=multi-user.target
+PATHUNIT
+  cat > "/etc/systemd/system/$HOST_PREP_UNIT.service" <<HELPERUNIT
+[Unit]
+Description=Nebulium home ($NAME): installs the browser's system packages, or sets up its desktop (fixed, nothing else)
+
+[Service]
+Type=oneshot
+TimeoutStartSec=30min
+ExecStart=/bin/bash $PREFIX/install.sh --host-prep --name $NAME
+HELPERUNIT
+  chmod 644 "/etc/systemd/system/$HOST_PREP_UNIT.path" "/etc/systemd/system/$HOST_PREP_UNIT.service"
+else
+  remove_host_prep
+fi
+HOST_ADMIN_ENV=""
+if [ "$SANDBOX" -eq 1 ]; then
+  cat > "/etc/systemd/system/$HOST_ADMIN_UNIT.service" <<ADMINUNIT
+[Unit]
+Description=Nebulium home ($NAME): runs, as administrator, each command its owner approved on her own device
+After=network.target
+
+[Service]
+Type=simple
+User=root
+Group=$NAME
+RuntimeDirectory=$HOST_ADMIN_UNIT
+RuntimeDirectoryMode=0750
+UMask=0027
+ExecStart=$PREFIX/node/bin/node $PREFIX/app/dist-server/host-admin.js --name $NAME
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+ADMINUNIT
+  chmod 644 "/etc/systemd/system/$HOST_ADMIN_UNIT.service"
+  HOST_ADMIN_ENV="Environment=NEB_HOST_ADMIN_SOCKET=/run/$HOST_ADMIN_UNIT/admin.sock"
+else
+  remove_host_admin
+fi
 
 # --- Caddy: the bundle's own copy (app/caddy/caddy, its digest checked when the bundle was built), so nothing is
 # downloaded here; allowed to bind ports 80 and 443 by a file capability on that one root-owned file.
@@ -468,6 +943,8 @@ REACH=$REACH
 REACH_ARG=$REACH_ARG
 SANDBOX=$SANDBOX
 RELAY_ONLY=$RELAY_ONLY
+BROWSER=$BROWSER
+DESKTOP=$DESKTOP
 MANIFESTFILE
 chmod 640 "$MANIFEST"; chown root:"$NAME" "$MANIFEST"
 
@@ -477,6 +954,7 @@ cat > "$UNIT_FILE" <<UNITFILE
 Description=Nebulium home ($NAME, port $PORT)
 After=network-online.target
 Wants=network-online.target
+$DESKTOP_UNIT
 
 [Service]
 Type=simple
@@ -490,8 +968,13 @@ Environment="OMB_CLI_PREFIX=sudo $PREFIX/cli"
 Environment=OMB_DISABLE_MODEL_CATALOG_FETCH=1
 Environment=OMB_COMPOSIO_BROKER=off
 Environment=OMB_WEBHOOK_PORT=$WEBHOOK_PORT
+Environment=NEB_MEMORY_GUARD=1
+Environment=NEB_SERVER_HOME=1
 $CADDY_ENV
+$CHROME_ENV
+$DESKTOP_ENV
 $REACH_ENV
+$HOST_ADMIN_ENV
 EnvironmentFile=-$ENV_DIR/runtime.env
 ExecStart=$PREFIX/node/bin/node $PREFIX/app/cli.js $SERVE_ARGS
 Restart=on-failure
@@ -516,6 +999,11 @@ step start start_failed
 report start
 systemctl daemon-reload
 systemctl enable --quiet "$UNIT"
+if [ "$BROWSER" -eq 1 ] || [ "$DESKTOP" -eq 1 ]; then systemctl enable --now --quiet "$HOST_PREP_UNIT.path" || echo "install.sh: WARNING: the helper for the browser's system packages did not start" >&2; fi
+if [ "$SANDBOX" -eq 1 ]; then
+  systemctl enable --quiet "$HOST_ADMIN_UNIT.service" && systemctl restart "$HOST_ADMIN_UNIT.service" \
+    || echo "install.sh: WARNING: the administrator helper did not start; Agents cannot run commands as administrator. See: journalctl -u $HOST_ADMIN_UNIT" >&2
+fi
 systemctl restart "$UNIT"
 
 # Ready means: this unit is running, and the program answering on the port is one of this unit's own processes.
@@ -536,10 +1024,13 @@ if [ "$READY" -ne 1 ]; then
 fi
 
 if [ "$SANDBOX" -eq 1 ]; then
-  # The server says in its log whether the sandbox came up.
+  # The server says in its log whether the sandbox came up, which can take a while after it answers on its port. The
+  # log is read whole, then searched: a `| grep -q` under pipefail fails whenever grep stops reading before journalctl
+  # is done (SIGPIPE), even with the line there.
   BOX=0
-  for _ in $(seq 1 10); do
-    if journalctl -u "$UNIT" --since "-3min" --no-pager 2>/dev/null | grep -q "bot box: on"; then BOX=1; break; fi
+  for _ in $(seq 1 60); do
+    BOX_LOG="$(journalctl -u "$UNIT" --since "-5min" --no-pager 2>/dev/null || true)"
+    case "$BOX_LOG" in *"bot box: on"*) BOX=1; break ;; *"bot box: off"*) break ;; esac
     sleep 1
   done
   if [ "$BOX" -eq 1 ]; then say "sandbox: on"; else echo "install.sh: WARNING: the sandbox did not come up; bots would run as the home's own user. See: journalctl -u $UNIT" >&2; fi
@@ -562,6 +1053,10 @@ chmod 755 "$PREFIX/cli" "$PREFIX/pair"
 # The new version runs: the installation stands, and the copy kept for a failed start is no longer needed.
 SWAPPED=0
 rm -rf "$PREFIX/app.prev" "$PREFIX/node.prev" "$PREFIX/VERSION.prev" "$PREFIX/unit.prev" "$PREFIX/manifest.prev"
+# Likewise a Chrome of an earlier pin, and what an interrupted download left; kept until now for a version put back.
+if [ "$BROWSER" -eq 1 ] && [ -x "$CHROME_BIN" ]; then
+  for old in "$BROWSER_DIR"/chrome-* "$BROWSER_DIR"/.work.*; do [ ! -e "$old" ] || [ "$old" = "$CHROME_HOME" ] || rm -rf "$old"; done
+fi
 
 say "Nebulium $(sed -n 1p "$PREFIX/VERSION") is running as $UNIT (data: $DATA/data)"
 STEP=claim
