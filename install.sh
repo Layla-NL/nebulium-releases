@@ -35,6 +35,10 @@
 # and the home runs all the same) and hands the app its pairing. Everything said goes to /var/log/nebulium-install.log
 # too, and a step that fails is told to the account service by a fixed code, so the app can say what went wrong.
 set -euo pipefail
+# What it makes is read by the home's own user (the program in /opt/<name>, unpacked with --no-same-permissions), so
+# the caller's umask is not taken: under 077 or 027 (a hardened image, a shell set so) the unit could not even enter
+# its working directory, and the installation stopped with start_failed. Files meant to be private say so themselves.
+umask 022
 
 NAME=nebulium
 PORT=""
@@ -471,7 +475,8 @@ if [ "$UNINSTALL" -eq 1 ]; then
     if [ -f "$APPARMOR_FILE" ]; then apparmor_parser -R "$APPARMOR_FILE" >/dev/null 2>&1 || true; rm -f "$APPARMOR_FILE"; fi
     rm -rf "$DATA" "$ENV_DIR"
     rm -f "/var/log/$NAME-install.log" "$HOST_ADMIN_LOG"
-    if id "$NAME" >/dev/null 2>&1; then userdel "$NAME" >/dev/null 2>&1 || true; fi
+    # Folders the home left in /tmp (its MCP helpers' own): a user made later with the same id would own them.
+    if id "$NAME" >/dev/null 2>&1; then find /tmp /var/tmp -maxdepth 1 -mindepth 1 -user "$NAME" -exec rm -rf {} + 2>/dev/null || true; userdel "$NAME" >/dev/null 2>&1 || true; fi
     say "removed $NAME, its data and its user"
   else
     say "removed the program; data is kept in $DATA (add --purge to delete it and the user)"
@@ -552,9 +557,17 @@ rollback() {
   elif [ "$EXISTING" -eq 0 ]; then
     echo "install.sh: removing the half-made installation" >&2
     systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
-    rm -f "$UNIT_FILE"; remove_host_prep; remove_desktop_host "$NAME" "$PREFIX"; systemctl daemon-reload || true
+    rm -f "$UNIT_FILE"; remove_host_prep; remove_host_admin; remove_desktop_host "$NAME" "$PREFIX"; systemctl daemon-reload || true
     rm -rf "${PREFIX:?}"
     if [ -f "$CHROME_APPARMOR_FILE" ]; then apparmor_parser -R "$CHROME_APPARMOR_FILE" >/dev/null 2>&1 || true; rm -f "$CHROME_APPARMOR_FILE"; fi
+    # Everything else this run made, so running the command again is a fresh installation and nothing half-made is
+    # left running (the administrator helper) or kept (the claim file holds the install code and the key). The log
+    # stays: it is what says why.
+    if [ -f "$APPARMOR_FILE" ]; then apparmor_parser -R "$APPARMOR_FILE" >/dev/null 2>&1 || true; rm -f "$APPARMOR_FILE"; fi
+    rm -rf "${DATA:?}" "${ENV_DIR:?}"
+    rm -f "$HOST_ADMIN_LOG"
+    # Folders the home left in /tmp (its MCP helpers' own): a user made later with the same id would own them.
+    if id "$NAME" >/dev/null 2>&1; then find /tmp /var/tmp -maxdepth 1 -mindepth 1 -user "$NAME" -exec rm -rf {} + 2>/dev/null || true; userdel "$NAME" >/dev/null 2>&1 || true; fi
   fi
 }
 finish() {
@@ -1041,7 +1054,10 @@ cat > "$PREFIX/cli" <<CLICMD
 #!/bin/sh
 case "\${1:-}" in
   pair) shift; exec runuser -u $NAME -- env HOME=$DATA/home OMB_CLI_PREFIX="sudo $PREFIX/cli" $PREFIX/node/bin/node $PREFIX/app/cli.js pair --port $PORT --data-dir $DATA/data "\$@" ;;
-  *) echo "usage: sudo $PREFIX/cli pair [--phone] [--label NAME] [--ttl 24h]" >&2; exit 2 ;;
+  status|devices) command=\$1; shift; exec runuser -u $NAME -- env HOME=$DATA/home OMB_CLI_PREFIX="sudo $PREFIX/cli" $PREFIX/node/bin/node $PREFIX/app/cli.js "\$command" "\$@" --port $PORT --data-dir $DATA/data ;;
+  doctor) shift; exec runuser -u $NAME -- env HOME=$DATA/home OMB_CLI_PREFIX="sudo $PREFIX/cli" $PREFIX/node/bin/node $PREFIX/app/cli.js doctor --host "\$@" --port $PORT --data-dir $DATA/data ;;
+  logs) shift; exec journalctl -u $UNIT --no-pager -n "\${1:-200}" ;;
+  *) echo "usage: sudo $PREFIX/cli pair [--phone] [--label NAME] [--ttl 24h] | status | devices [revoke ID] | doctor | logs [LINES]" >&2; exit 2 ;;
 esac
 CLICMD
 cat > "$PREFIX/pair" <<PAIRCMD
