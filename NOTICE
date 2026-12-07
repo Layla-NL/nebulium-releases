@@ -110,7 +110,7 @@ or endorsed by OpenMausBot or its contributors. The upstream `enterprise/`
 directory is not included. Files changed from upstream carry a
 "Modified by Nebulium" notice.
 
-The home's own vector model (nebulium/memory/own/local/) is jina-embeddings-v2-base-zh,
+The home's own vector model (nebulium/mind/memory/own/local/, from Nebulium Mind) is jina-embeddings-v2-base-zh,
 Copyright Jina AI GmbH, used under the Apache License, Version 2.0, in the 8-bit ONNX
 export published as Xenova/jina-embeddings-v2-base-zh (Apache-2.0). Its files are not in
 this repository or the install bundle: a home downloads them unmodified from
