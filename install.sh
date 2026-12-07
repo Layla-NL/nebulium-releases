@@ -5,6 +5,8 @@
 #   sudo bash install.sh --claim nbi_… --handoff KEY [--relay-only]   (the command the Nebulium app gives: no domain,
 #        no pairing code; --relay-only: never ports 80 and 443, the relay only)
 #   sudo bash install.sh --uninstall [--purge]
+#   Once installed, Tailscale as one more way in beside the relay, on and off at any time with no new install:
+#   sudo /opt/<name>/cli tailscale on | off | status   (nebulium/reach/tailscale-cli.ts; guide: docs/tailscale.md)
 #   --no-browser: leave out what the Agents' browser needs from the system (below)
 #   --no-desktop: leave out what an Agent's own desktop needs (below)
 #
@@ -25,6 +27,12 @@
 # With the sandbox on (the default) it also writes <name>-host-admin.service: a root helper that runs, one at a time,
 # the commands the owner approved on her own device for an Agent to run as administrator (nebulium/hands/host/helper.ts;
 # every request and its exit code in /var/log/<name>-host-admin.log). It runs nothing while the Agents' sandbox is off.
+# It also writes <name>-tailscale.path and .service: the root helper behind the phone's Tailscale switch
+# (nebulium/reach/tailscale-helper.ts). The home writes one of three words (install, on, off) to a request file; the
+# helper installs Tailscale with Tailscale's own installer, turns the way on or off, and answers in /etc/<name>.
+# And <name>-auto-upgrade.timer and .service: once a night, at a moment of its own between 03:00 and 05:00 server time,
+# it touches a file in the home's data as the home's user, and nothing else; the home then upgrades itself as the
+# phone's 升级 does, when that is on (the default) and every Agent is idle (nebulium/phone/auto-upgrade.ts).
 # Running it again upgrades in place: the data and the options given before are kept, and a version that does not
 # start is replaced by the one that ran.
 #
@@ -325,8 +333,9 @@ remove_desktop_host() { # name prefix: what desktop_host_setup set up for this h
   if [ -f "/etc/apparmor.d/nebulium-podman-$name" ]; then apparmor_parser -R "/etc/apparmor.d/nebulium-podman-$name" >/dev/null 2>&1 || true; rm -f "/etc/apparmor.d/nebulium-podman-$name"; fi
 }
 # --host-prep: the root helper's one job, started by <name>-host-prep.path when the home writes its request file. The
-# request is one line, "browser-libraries <id>" or "desktop-host <id>" (the second only where the desktop was not
-# turned off); anything else is ignored. It names no package and no command: what is done is the lists and steps
+# request is one line, "browser-libraries <id>", "desktop-host <id>" (only where the desktop was not turned off) or
+# "tailscale-helper <id>" (tailscale_helper_write, for a home upgraded by an older installer), "auto-upgrade-timer <id>"
+# (auto_upgrade_timer_write, likewise); anything else is ignored. It names no package and no command: what is done is the lists and steps
 # above. The answer goes into a root-owned file the home's group may read.
 host_prep_run() {
   local request="$1" result="$2" group="$3" chrome="$4" prefix="${5:-}" desktop="${6:-0}" line="" kind="" id="-" state="refused" missing="" failed="" tmp
@@ -334,10 +343,20 @@ host_prep_run() {
   case "$line" in
     "browser-libraries "*) kind=browser; id="${line#browser-libraries }" ;;
     "desktop-host "*) kind=desktop; id="${line#desktop-host }" ;;
+    "tailscale-helper "*) kind=tailscale; id="${line#tailscale-helper }" ;;
+    "auto-upgrade-timer "*) kind=autoupgrade; id="${line#auto-upgrade-timer }" ;;
   esac
   [ "$kind" != desktop ] || { [ "$desktop" = 1 ] && [ -n "$prefix" ]; } || kind=""
   if [ -n "$kind" ] && [[ "$id" =~ ^[a-z0-9]{8,32}$ ]]; then
-    if [ "$kind" = browser ]; then
+    if [ "$kind" = tailscale ]; then
+      # A home upgraded by an installer that had no Tailscale helper yet: the same units an installation writes.
+      say "the home asked for its Tailscale helper (request $id)"
+      if tailscale_helper_write "$(manifest_value PORT)" && systemctl daemon-reload && systemctl enable --now --quiet "$TAILSCALE_UNIT.path"; then state=done; else state=failed; fi
+    elif [ "$kind" = autoupgrade ]; then
+      # A home upgraded by an installer that had no nightly upgrade yet: the same timer an installation writes.
+      say "the home asked for its nightly upgrade timer (request $id)"
+      if auto_upgrade_timer_write && systemctl daemon-reload && systemctl enable --now --quiet "$AUTO_UPGRADE_UNIT.timer"; then state=done; else state=failed; fi
+    elif [ "$kind" = browser ]; then
       say "the home asked for the browser's system packages (request $id)"
       if browser_libraries; then state=done; else state=failed; fi
       failed="$BROWSER_PACKAGES_FAILED"
@@ -358,7 +377,12 @@ host_prep_run() {
 }
 # <<< browser-host
 
-set_reach() { [ "$REACH_SET" -eq 0 ] || die "choose one of --domain, --tailscale, --lan, --public-url, --local-only, --claim"; REACH_SET=1; REACH="$1"; REACH_ARG="${2:-}"; }
+set_reach() {
+  # Tailscale beside the account (and its relay) is not an install option: it is turned on and off on the installed
+  # home, at any time (`cli tailscale on`, nebulium/reach/tailscale-cli.ts).
+  case "$REACH_SET:$REACH:$1" in 1:tailscale:account|1:account:tailscale) die "--tailscale does not go with --claim: install with the app's command, then add Tailscale as one more way in (the relay stays): sudo /opt/$NAME/cli tailscale on" ;; esac
+  [ "$REACH_SET" -eq 0 ] || die "choose one of --domain, --tailscale, --lan, --public-url, --local-only, --claim"; REACH_SET=1; REACH="$1"; REACH_ARG="${2:-}"
+}
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -447,6 +471,84 @@ remove_host_admin() {
   systemctl disable --now "$HOST_ADMIN_UNIT.service" >/dev/null 2>&1 || true
   rm -f "/etc/systemd/system/$HOST_ADMIN_UNIT.service"
 }
+# The root helper behind the phone's Tailscale switch (nebulium/reach/tailscale-helper.ts): the home writes
+# TAILSCALE_REQUEST (its own folder, one line "install|on|off <id>"), the path unit starts the service, which runs the
+# bundled tailscale-cli.js apply as root and answers in the root-owned TAILSCALE_STATE the home's group may read.
+TAILSCALE_UNIT="$NAME-tailscale"
+TAILSCALE_REQUEST="$DATA/tailscale/request"
+TAILSCALE_STATE="$ENV_DIR/tailscale.state"
+tailscale_helper_write() { # port
+  [[ "${1:-}" =~ ^[0-9]{4,5}$ ]] || return 1
+  install -d -o "$NAME" -g "$NAME" -m 700 "$DATA/tailscale" || return 1
+  cat > "/etc/systemd/system/$TAILSCALE_UNIT.path" <<TSPATH
+[Unit]
+Description=Nebulium home ($NAME): its request to install Tailscale or turn its Tailscale way in on or off
+
+[Path]
+PathChanged=$TAILSCALE_REQUEST
+Unit=$TAILSCALE_UNIT.service
+
+[Install]
+WantedBy=multi-user.target
+TSPATH
+  cat > "/etc/systemd/system/$TAILSCALE_UNIT.service" <<TSSERVICE
+[Unit]
+Description=Nebulium home ($NAME): installs Tailscale, or turns its Tailscale way in on or off (install, on, off; nothing else)
+After=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=30min
+ExecStart=$PREFIX/node/bin/node $PREFIX/app/dist-server/tailscale-cli.js apply --request $TAILSCALE_REQUEST --state $TAILSCALE_STATE --port $1 --data-dir $DATA/data
+TSSERVICE
+  chmod 644 "/etc/systemd/system/$TAILSCALE_UNIT.path" "/etc/systemd/system/$TAILSCALE_UNIT.service" || return 1
+  # What the home looks for to know the helper is there (reach/tailscale-switch.ts helperPlace); an answer is kept.
+  if [ ! -f "$TAILSCALE_STATE" ] || [ -L "$TAILSCALE_STATE" ]; then rm -f "$TAILSCALE_STATE"; printf '{"id":null,"phase":"idle","at":0}\n' > "$TAILSCALE_STATE" || return 1; fi
+  chown root:"$NAME" "$TAILSCALE_STATE" && chmod 640 "$TAILSCALE_STATE"
+}
+remove_tailscale_helper() {
+  systemctl disable --now "$TAILSCALE_UNIT.path" >/dev/null 2>&1 || true
+  systemctl stop "$TAILSCALE_UNIT.service" >/dev/null 2>&1 || true
+  rm -f "/etc/systemd/system/$TAILSCALE_UNIT.path" "/etc/systemd/system/$TAILSCALE_UNIT.service" "$TAILSCALE_STATE"
+}
+# The nightly look for a new version (nebulium/phone/auto-upgrade.ts): the timer fires once a night at a moment picked
+# anew each night between 03:00 and 05:00, server time (so that not every home asks at once), and its service only
+# touches AUTO_UPGRADE_TICK as the home's user. The home decides the rest (on or off, every Agent idle, the version not
+# failed twice) and upgrades through the administrator helper, as the phone's 升级 does. Nothing here runs as root.
+AUTO_UPGRADE_UNIT="$NAME-auto-upgrade"
+AUTO_UPGRADE_TICK="$DATA/data/nebulium/auto-upgrade.tick"
+auto_upgrade_timer_write() {
+  cat > "/etc/systemd/system/$AUTO_UPGRADE_UNIT.timer" <<AUTOTIMER
+[Unit]
+Description=Nebulium home ($NAME): once a night, between 03:00 and 05:00, its look for a new version
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+RandomizedDelaySec=2h
+AccuracySec=1min
+Persistent=false
+Unit=$AUTO_UPGRADE_UNIT.service
+
+[Install]
+WantedBy=timers.target
+AUTOTIMER
+  cat > "/etc/systemd/system/$AUTO_UPGRADE_UNIT.service" <<AUTOSERVICE
+[Unit]
+Description=Nebulium home ($NAME): tells the home it is time for its nightly look for a new version (a file touched, nothing else)
+
+[Service]
+Type=oneshot
+User=$NAME
+Group=$NAME
+ExecStart=/usr/bin/env mkdir -p $DATA/data/nebulium
+ExecStart=/usr/bin/env touch $AUTO_UPGRADE_TICK
+AUTOSERVICE
+  chmod 644 "/etc/systemd/system/$AUTO_UPGRADE_UNIT.timer" "/etc/systemd/system/$AUTO_UPGRADE_UNIT.service"
+}
+remove_auto_upgrade_timer() {
+  systemctl disable --now "$AUTO_UPGRADE_UNIT.timer" >/dev/null 2>&1 || true
+  rm -f "/etc/systemd/system/$AUTO_UPGRADE_UNIT.timer" "/etc/systemd/system/$AUTO_UPGRADE_UNIT.service"
+}
 
 ours() { [ -f "$MANIFEST" ] && [ ! -L "$MANIFEST" ] && [ "$(stat -c %u "$MANIFEST")" = 0 ] && [ "$(sed -n 1p "$MANIFEST")" = "$MANIFEST_MARK" ]; }
 manifest_value() { sed -n "s/^$1=//p" "$MANIFEST" 2>/dev/null | head -n 1; }
@@ -466,8 +568,12 @@ if [ "$UNINSTALL" -eq 1 ]; then
   rm -f "$UNIT_FILE"
   remove_host_prep
   remove_host_admin
+  remove_tailscale_helper
+  remove_auto_upgrade_timer
   remove_desktop_host "$NAME" "$PREFIX"
   systemctl daemon-reload
+  # Tailscale's share to the home's port, if `cli tailscale on` made one: it would lead nowhere now.
+  [ ! -x "$PREFIX/cli" ] || "$PREFIX/cli" tailscale off >/dev/null 2>&1 || true
   rm -rf "$PREFIX"
   # The browser in /opt/$NAME went with it, so its sandbox rule goes too.
   if [ -f "$CHROME_APPARMOR_FILE" ]; then apparmor_parser -R "$CHROME_APPARMOR_FILE" >/dev/null 2>&1 || true; rm -f "$CHROME_APPARMOR_FILE"; fi
@@ -557,7 +663,7 @@ rollback() {
   elif [ "$EXISTING" -eq 0 ]; then
     echo "install.sh: removing the half-made installation" >&2
     systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
-    rm -f "$UNIT_FILE"; remove_host_prep; remove_host_admin; remove_desktop_host "$NAME" "$PREFIX"; systemctl daemon-reload || true
+    rm -f "$UNIT_FILE"; remove_host_prep; remove_host_admin; remove_tailscale_helper; remove_auto_upgrade_timer; remove_desktop_host "$NAME" "$PREFIX"; systemctl daemon-reload || true
     rm -rf "${PREFIX:?}"
     if [ -f "$CHROME_APPARMOR_FILE" ]; then apparmor_parser -R "$CHROME_APPARMOR_FILE" >/dev/null 2>&1 || true; rm -f "$CHROME_APPARMOR_FILE"; fi
     # Everything else this run made, so running the command again is a fresh installation and nothing half-made is
@@ -570,9 +676,68 @@ rollback() {
     if id "$NAME" >/dev/null 2>&1; then find /tmp /var/tmp -maxdepth 1 -mindepth 1 -user "$NAME" -exec rm -rf {} + 2>/dev/null || true; userdel "$NAME" >/dev/null 2>&1 || true; fi
   fi
 }
+# How an upgrade of a home already here ended, for the home to tell the phone that asked for it
+# (nebulium/phone/upgrade-outcome.ts): the version that runs now, and whether the previous one was put back.
+upgrade_result() {
+  [ "${EXISTING:-0}" -eq 1 ] && [ -d "$DATA/data/nebulium" ] || return 0
+  local ok=$1 file="$DATA/data/nebulium/upgrade-result.json" running=false back=false version
+  version="$(sed -n 1p "$PREFIX/VERSION" 2>/dev/null || true)"
+  [ "$(systemctl is-active "$UNIT" 2>/dev/null || true)" = active ] && running=true
+  [ "$ROLLED_BACK" -eq 1 ] && back=true
+  printf '{"at":%s000,"ok":%s,"version":"%s","step":"%s","problem":"%s","rolledBack":%s,"running":%s}\n' \
+    "$(date +%s)" "$ok" "$version" "$STEP" "$PROBLEM" "$back" "$running" > "$file.tmp" 2>/dev/null \
+    && chown "$NAME:$NAME" "$file.tmp" 2>/dev/null && chmod 600 "$file.tmp" && mv -f "$file.tmp" "$file" || rm -f "$file.tmp"
+}
+# Before an upgrade takes its place (the home stopped, the old program still there): the data folder, as it is, in one
+# archive under $DATA/upgrade-snapshots (beside the data, never in it; --purge takes it with the rest), named by the
+# version it was and when. What can be fetched again is left out: the desktop images and other tools, the local vector
+# model, caches. The two newest are kept. Never stops the upgrade: with too little room, or a failure making it, the
+# upgrade goes on and says so. A fresh installation has nothing to keep; the very version run again is not upgraded.
+SNAPSHOT=""
+SNAPSHOT_EXCLUDE="tools models cache"
+snapshot_data() {
+  [ "$EXISTING" -eq 1 ] && [ -d "$DATA/data" ] || return 0
+  local dir="$DATA/upgrade-snapshots" from stamp file need=0 free part kept
+  from="$(sed -n 1p "$PREFIX/VERSION" 2>/dev/null | tr -cd 'A-Za-z0-9._+-')"
+  stamp="$(date -u +%Y%m%d-%H%M%S)"
+  file="$dir/${from:-unknown}-$stamp.tar.gz"
+  # Room: the folder's size without what is left out (as if nothing compressed), and a fifth more besides.
+  need="$(du -sk "$DATA/data" 2>/dev/null | awk '{ print $1 }' || true)"; need=${need:-0}
+  for part in $SNAPSHOT_EXCLUDE; do
+    [ -d "$DATA/data/$part" ] || continue
+    kept="$(du -sk "$DATA/data/$part" 2>/dev/null | awk '{ print $1 }' || true)"; need=$((need - ${kept:-0}))
+  done
+  mkdir -p "$dir" && chmod 700 "$dir" || { echo "    警告：没能建立升级前的数据备份目录 ${dir}，这次升级不做备份，照常进行。" ; echo "    Warning: could not make $dir; the upgrade goes on without a copy of the data from before it."; return 0; }
+  free="$(df -Pk "$dir" 2>/dev/null | awk 'NR == 2 { print $4 }' || true)"
+  if [ -n "$free" ] && [ "$free" -lt $((need + need / 5)) ]; then
+    echo "    警告：磁盘空间不够（约需 $(( (need + need / 5) / 1024 )) MB，只剩 $((free / 1024)) MB），这次升级前没有备份数据，升级照常进行。腾出空间后，下次升级会照常备份。"
+    echo "    Warning: not enough disk space (about $(( (need + need / 5) / 1024 )) MB needed, $((free / 1024)) MB free): no copy of the data was made before this upgrade; it goes on."
+    return 0
+  fi
+  set -- ; for part in $SNAPSHOT_EXCLUDE; do set -- "$@" "--exclude=data/$part"; done
+  if tar -C "$DATA" "$@" -czf "$file.part" data 2>/dev/null && chmod 600 "$file.part" && mv -f "$file.part" "$file"; then
+    SNAPSHOT="$file"
+    # The two newest (this one among them); an interrupted one's leftovers go too.
+    rm -f "$dir"/*.part
+    kept=0
+    for old in $(ls -1t "$dir"/*.tar.gz 2>/dev/null); do kept=$((kept + 1)); [ "$kept" -le 2 ] || rm -f "$old"; done
+    echo "    升级前的数据已备份到 ${file}（$(du -h "$file" | awk '{ print $1 }')）；要恢复，依次运行："
+    echo "    Data from before the upgrade is saved in $file; to restore it, run:"
+    echo "      sudo systemctl stop $UNIT"
+    echo "      sudo mv $DATA/data $DATA/data.before-restore"
+    echo "      sudo tar -C $DATA -xzf $file"
+    echo "      sudo mv $DATA/data.before-restore/tools $DATA/data.before-restore/models $DATA/data/ 2>/dev/null"
+    echo "      sudo systemctl start $UNIT"
+  else
+    rm -f "$file.part"
+    echo "    警告：升级前的数据备份没有做成（磁盘可能满了），这次升级不做备份，照常进行。"
+    echo "    Warning: the copy of the data from before the upgrade could not be made (the disk may be full); the upgrade goes on without it."
+  fi
+}
 finish() {
   code=$?
   [ "$code" -eq 0 ] || { report "$STEP" "$PROBLEM"; rollback; }
+  if [ "$UNINSTALL" -ne 1 ]; then if [ "$code" -eq 0 ]; then upgrade_result true; else upgrade_result false; fi; fi
   [ -z "$WORK" ] || rm -rf "$WORK"
   exit "$code"
 }
@@ -596,7 +761,12 @@ if [ "$REACH" = account ]; then
 fi
 step download download_failed
 
-if [ -z "$BUNDLE" ] && [ -n "$HERE" ] && [ -f "$HERE/app/cli.js" ] && [ -x "$HERE/node/bin/node" ]; then
+# The installed copy (/opt/<name>/install.sh, which the home runs to upgrade itself from the phone) also sits beside
+# app/ and node/: that is the installation, not a bundle, and copying it onto itself failed ("are the same file") and
+# rolled every upgrade back. Run from there, it downloads the current release as the public command does.
+PREFIX_REAL="$(cd "$PREFIX" 2>/dev/null && pwd -P || echo "$PREFIX")"
+HERE_REAL="$(cd "$HERE" 2>/dev/null && pwd -P || echo "$HERE")"
+if [ -z "$BUNDLE" ] && [ -n "$HERE" ] && [ "$HERE_REAL" != "$PREFIX_REAL" ] && [ -f "$HERE/app/cli.js" ] && [ -x "$HERE/node/bin/node" ]; then
   SRC="$HERE"
 else
   WORK="$(mktemp -d)"
@@ -803,7 +973,15 @@ DESKTOP_ENV=""
 DESKTOP_UNIT=""
 if [ "$DESKTOP" -eq 1 ]; then
   say "preparing what an Agent's own desktop needs from this system"
-  desktop_host_setup "$NAME" "$PREFIX" "$NAME" || echo "install.sh: WARNING: the desktop's setup is not complete here ($DESKTOP_FAILED); the home's status says so, and Prepare in the app asks again" >&2
+  if ! desktop_host_setup "$NAME" "$PREFIX" "$NAME"; then
+    echo "install.sh: WARNING: the desktop's setup is not complete here ($DESKTOP_FAILED); the home's status says so, and Prepare in the app asks again" >&2
+    # Ubuntu 26.04: the desktop's containers do not start yet (runc cannot make its mount points there; being looked
+    # into). Said plainly: everything else works.
+    if [ "$(. /etc/os-release 2>/dev/null; echo "${ID:-}-${VERSION_ID:-}")" = ubuntu-26.04 ]; then
+      echo "    Ubuntu 26.04 上 Agent 的独立桌面暂不可用（我们正在修）；聊天、浏览器、命令和其他功能都不受影响。"
+      echo "    On Ubuntu 26.04 an Agent's own desktop is not available yet (being fixed); chat, the browser, commands and everything else work."
+    fi
+  fi
   RUN_UID="$(id -u "$NAME")"
   # Always written: the helper may finish later what is missing now, and the home then finds it with no new unit.
   DESKTOP_ENV="Environment=OMB_EXTRA_PATH=$PREFIX/podman/bin
@@ -831,6 +1009,9 @@ cp -R "$SRC/app" "$PREFIX/app.new"
 cp -R "$SRC/node" "$PREFIX/node.new"
 chown -R root:root "$PREFIX/app.new" "$PREFIX/node.new"
 chmod -R go-w "$PREFIX/app.new" "$PREFIX/node.new"
+# Nebulium Mind installed apart from the runtime (nebulium/mind-bridge/installed.ts): the home itself puts a newer Mind
+# here, one folder per version, and loads it at its next start; kept across upgrades of the runtime.
+install -d -o "$NAME" -g "$NAME" -m 755 "$PREFIX/mind"
 
 SERVE_ARGS="serve --port $PORT --data-dir $DATA/data --no-pair"
 # Ports 80 and 443 are for Caddy alone (the home's name with its certificate): the program in the bundle is given the
@@ -850,20 +1031,34 @@ esac
 
 # --- swap: from here on a failure puts back what was there ---
 if systemctl is-active --quiet "$UNIT"; then WAS_ACTIVE=1; fi
+# The very version that runs here (the same command run a second time, as a person does when pairing seems slow): the
+# running home is left alone, so a phone pairing with it is not cut off. What is missing is still put in place, the
+# unit is written again, and the home is started again only if its unit changed. A claim given again reaches the
+# running home through its claim file (nebulium/reach: it looks every few seconds and hands the app a new pairing).
+SAME=0
+if [ "$EXISTING" -eq 1 ] && [ "$WAS_ACTIVE" -eq 1 ] && [ -d "$PREFIX/app" ] && [ -d "$PREFIX/node" ] && cmp -s "$SRC/VERSION" "$PREFIX/VERSION"; then
+  SAME=1
+  rm -rf "$PREFIX/app.new" "$PREFIX/node.new"
+fi
 if [ "$EXISTING" -eq 1 ]; then
   rm -rf "$PREFIX/app.prev" "$PREFIX/node.prev" "$PREFIX/VERSION.prev" "$PREFIX/unit.prev" "$PREFIX/manifest.prev"
   [ ! -f "$UNIT_FILE" ] || cp "$UNIT_FILE" "$PREFIX/unit.prev"
   cp "$MANIFEST" "$PREFIX/manifest.prev"
   [ ! -f "$PREFIX/VERSION" ] || cp "$PREFIX/VERSION" "$PREFIX/VERSION.prev"
 fi
-SWAPPED=1
-if [ "$WAS_ACTIVE" -eq 1 ]; then say "stopping the running home to upgrade it"; systemctl stop "$UNIT"; fi
-for part in app node; do
-  [ ! -e "$PREFIX/$part" ] || mv "$PREFIX/$part" "$PREFIX/$part.prev"
-  mv "$PREFIX/$part.new" "$PREFIX/$part"
-done
-cp "$SRC/VERSION" "$PREFIX/VERSION"
-cp "$SRC/install.sh" "$PREFIX/install.sh"
+if [ "$SAME" -eq 1 ]; then
+  say "Nebulium $(sed -n 1p "$PREFIX/VERSION") is already installed and running here: it is left running"
+else
+  SWAPPED=1
+  if [ "$WAS_ACTIVE" -eq 1 ]; then say "stopping the running home to upgrade it"; systemctl stop "$UNIT"; fi
+  snapshot_data
+  for part in app node; do
+    [ ! -e "$PREFIX/$part" ] || mv "$PREFIX/$part" "$PREFIX/$part.prev"
+    mv "$PREFIX/$part.new" "$PREFIX/$part"
+  done
+  cp "$SRC/VERSION" "$PREFIX/VERSION"
+fi
+[ "$SRC/install.sh" -ef "$PREFIX/install.sh" ] || cp "$SRC/install.sh" "$PREFIX/install.sh"
 chmod 755 "$PREFIX/install.sh"
 if [ "$BROWSER" -eq 1 ] || [ "$DESKTOP" -eq 1 ]; then
   cat > "/etc/systemd/system/$HOST_PREP_UNIT.path" <<PATHUNIT
@@ -916,6 +1111,15 @@ ADMINUNIT
 else
   remove_host_admin
 fi
+TAILSCALE_ENV=""
+if tailscale_helper_write "$PORT"; then
+  TAILSCALE_ENV="Environment=NEB_TAILSCALE_REQUEST=$TAILSCALE_REQUEST
+Environment=NEB_TAILSCALE_STATE=$TAILSCALE_STATE"
+else
+  echo "install.sh: WARNING: the helper for switching Tailscale from the phone could not be written; it can still be turned on here: sudo $PREFIX/cli tailscale on" >&2
+fi
+AUTO_UPGRADE=0
+if auto_upgrade_timer_write; then AUTO_UPGRADE=1; else echo "install.sh: WARNING: the nightly upgrade's timer could not be written; upgrade from the phone's runtime page instead" >&2; fi
 
 # --- Caddy: the bundle's own copy (app/caddy/caddy, its digest checked when the bundle was built), so nothing is
 # downloaded here; allowed to bind ports 80 and 443 by a file capability on that one root-owned file.
@@ -988,6 +1192,7 @@ $CHROME_ENV
 $DESKTOP_ENV
 $REACH_ENV
 $HOST_ADMIN_ENV
+$TAILSCALE_ENV
 EnvironmentFile=-$ENV_DIR/runtime.env
 ExecStart=$PREFIX/node/bin/node $PREFIX/app/cli.js $SERVE_ARGS
 Restart=on-failure
@@ -1013,11 +1218,17 @@ report start
 systemctl daemon-reload
 systemctl enable --quiet "$UNIT"
 if [ "$BROWSER" -eq 1 ] || [ "$DESKTOP" -eq 1 ]; then systemctl enable --now --quiet "$HOST_PREP_UNIT.path" || echo "install.sh: WARNING: the helper for the browser's system packages did not start" >&2; fi
+[ -z "$TAILSCALE_ENV" ] || systemctl enable --now --quiet "$TAILSCALE_UNIT.path" || echo "install.sh: WARNING: the helper for switching Tailscale from the phone did not start" >&2
+[ "$AUTO_UPGRADE" -eq 0 ] || systemctl enable --now --quiet "$AUTO_UPGRADE_UNIT.timer" || echo "install.sh: WARNING: the nightly upgrade's timer did not start; upgrade from the phone's runtime page instead" >&2
 if [ "$SANDBOX" -eq 1 ]; then
   systemctl enable --quiet "$HOST_ADMIN_UNIT.service" && systemctl restart "$HOST_ADMIN_UNIT.service" \
     || echo "install.sh: WARNING: the administrator helper did not start; Agents cannot run commands as administrator. See: journalctl -u $HOST_ADMIN_UNIT" >&2
 fi
-systemctl restart "$UNIT"
+if [ "$SAME" -eq 1 ] && [ -f "$PREFIX/unit.prev" ] && cmp -s "$UNIT_FILE" "$PREFIX/unit.prev"; then
+  : # left running (above): nothing of it changed
+else
+  systemctl restart "$UNIT"
+fi
 
 # Ready means: this unit is running, and the program answering on the port is one of this unit's own processes.
 say "waiting for the home to answer"
@@ -1056,8 +1267,9 @@ case "\${1:-}" in
   pair) shift; exec runuser -u $NAME -- env HOME=$DATA/home OMB_CLI_PREFIX="sudo $PREFIX/cli" $PREFIX/node/bin/node $PREFIX/app/cli.js pair --port $PORT --data-dir $DATA/data "\$@" ;;
   status|devices) command=\$1; shift; exec runuser -u $NAME -- env HOME=$DATA/home OMB_CLI_PREFIX="sudo $PREFIX/cli" $PREFIX/node/bin/node $PREFIX/app/cli.js "\$command" "\$@" --port $PORT --data-dir $DATA/data ;;
   doctor) shift; exec runuser -u $NAME -- env HOME=$DATA/home OMB_CLI_PREFIX="sudo $PREFIX/cli" $PREFIX/node/bin/node $PREFIX/app/cli.js doctor --host "\$@" --port $PORT --data-dir $DATA/data ;;
-  logs) shift; exec journalctl -u $UNIT --no-pager -n "\${1:-200}" ;;
-  *) echo "usage: sudo $PREFIX/cli pair [--phone] [--label NAME] [--ttl 24h] | status | devices [revoke ID] | doctor | logs [LINES]" >&2; exit 2 ;;
+  logs) shift; if [ "\${1:-}" = phone ]; then shift; exec runuser -u $NAME -- env HOME=$DATA/home $PREFIX/node/bin/node $PREFIX/app/dist-server/client-diagnostics-cli.js --data-dir $DATA/data "\$@"; fi; if [ "\${1:-}" = crash ]; then shift; exec runuser -u $NAME -- env HOME=$DATA/home $PREFIX/node/bin/node $PREFIX/app/dist-server/crash-reports-cli.js --data-dir $DATA/data "\$@"; fi; exec journalctl -u $UNIT --no-pager -n "\${1:-200}" ;;
+  tailscale) shift; exec env OMB_CLI_PREFIX="sudo $PREFIX/cli" $PREFIX/node/bin/node $PREFIX/app/dist-server/tailscale-cli.js "\$@" --port $PORT --data-dir $DATA/data ;;
+  *) echo "usage: sudo $PREFIX/cli pair [--phone] [--label NAME] [--ttl 24h] | status | devices [revoke ID] | doctor | tailscale on|off|status | logs [LINES] | logs phone [--device ID] [--since TIME] [--until TIME] [--local] [--help] | logs crash [list | export ID] [--help]" >&2; exit 2 ;;
 esac
 CLICMD
 cat > "$PREFIX/pair" <<PAIRCMD
@@ -1095,14 +1307,61 @@ if [ "$REACH" = account ]; then
     code_invalid) echo "    安装码无效或已过期。请在 Nebulium App 中重新生成安装命令，再运行一次。" ; echo "    The install code is invalid or has expired. Create a new install command in the Nebulium app and run it again." ;;
     home_limit) echo "    该账号下的运行端数量已达上限。请先在 App 中移除不再使用的运行端，再运行一次。" ; echo "    This account has the most runtimes it can hold. Remove one in the app, then run this again." ;;
     *)
-      if [ "$R_VIA" = direct ]; then echo "    已挂到你的账号，网址 $R_ADDRESS。回到 Nebulium App 即可完成配对。"; echo "    Linked to your account at $R_ADDRESS. Open the Nebulium app to finish pairing."
+      # An upgrade (no --claim): her phone is paired already; nothing to finish in the app.
+      if [ -z "$CLAIM" ] && [ "$EXISTING" -eq 1 ]; then
+        if [ "$R_VIA" = direct ]; then echo "    已升级，仍挂在你的账号下，网址 $R_ADDRESS。App 会自己连上，不用重新配对。"; echo "    Upgraded; still linked to your account at $R_ADDRESS. The app reconnects by itself; no need to pair again."
+        else echo "    已升级，仍挂在你的账号下，经中继连接。App 会自己连上，不用重新配对。"; echo "    Upgraded; still linked to your account, reached through the relay. The app reconnects by itself; no need to pair again."; fi
+      elif [ "$R_VIA" = direct ]; then echo "    已挂到你的账号，网址 $R_ADDRESS。回到 Nebulium App 即可完成配对。"; echo "    Linked to your account at $R_ADDRESS. Open the Nebulium app to finish pairing."
       elif [ "$R_VIA" = relay ]; then echo "    已挂到你的账号，经中继连接。回到 Nebulium App 即可完成配对。"; echo "    Linked to your account, reached through the relay. Open the Nebulium app to finish pairing."
       else echo "    运行端已启动，正在后台挂到你的账号，完成后 App 会显示。"; echo "    The runtime is running and still linking itself to your account; the app shows it once done."; fi ;;
   esac
 fi
 case "$REACH" in
   "") echo "    It answers only on this machine (127.0.0.1:$PORT). Run this again with --domain, --tailscale, --lan or --public-url so a phone can reach it." ;;
-  domain) echo "    Point DNS for $REACH_ARG at this server; the certificate is fetched by itself once it does." ;;
+  domain)
+    # Whether the name leads here yet, said in words (a beta user was left with a name that did not: no word of why, and
+    # no other way in). Asked for up to 90 s: the certificate takes a moment after the name points here.
+    say "checking https://$REACH_ARG from outside"
+    DOMAIN_STATE="$("$PREFIX/node/bin/node" -e '
+      const [name, port] = process.argv.slice(1);
+      const dns = require("node:dns").promises;
+      const wellKnown = "/.well-known/openmausbot/environment";
+      (async () => {
+        let ips = [];
+        try { ips = await dns.resolve4(name); } catch (error) { if (["ENOTFOUND", "ENODATA"].includes(error.code)) return "nodns"; }
+        const local = await (await fetch(`http://127.0.0.1:${port}${wellKnown}`)).json().catch(() => ({}));
+        let last = "noanswer";
+        for (const end = Date.now() + 90_000; Date.now() < end;) {
+          try {
+            const remote = await (await fetch(`https://${name}${wellKnown}`, { signal: AbortSignal.timeout(8_000), redirect: "error" })).json().catch(() => null);
+            if (remote && remote.environmentId === local.environmentId) return "ok";
+            if (remote && remote.environmentId) return "other " + ips.join(",");
+            last = "noanswer " + ips.join(",");
+          } catch (error) {
+            const code = error.cause && error.cause.code || "";
+            last = (/CERT|SSL|TLS|ERR_TLS/i.test(code + " " + error.message) ? "nocert " : "noanswer ") + ips.join(",");
+          }
+          await new Promise((resolve) => setTimeout(resolve, 5_000));
+        }
+        return last;
+      })().then((state) => process.stdout.write(state), () => process.stdout.write("unknown"));
+    ' "$REACH_ARG" "$PORT" 2>/dev/null || echo unknown)"
+    read -r D_STATE D_IPS <<<"$DOMAIN_STATE"
+    case "$D_STATE" in
+      ok) echo "    网址 https://$REACH_ARG 已可用，手机和浏览器都能打开。"; echo "    https://$REACH_ARG answers as this home." ;;
+      nodns) echo "    $REACH_ARG 还没有解析记录：请在域名服务商处加一条 A 记录指向这台服务器的公网 IP；生效后证书会自动申请，不用再运行安装命令。"
+             echo "    $REACH_ARG has no DNS record yet: add an A record pointing at this server's public IP; the certificate follows by itself." ;;
+      other) echo "    $REACH_ARG 指向的是另一台服务器（${D_IPS}）：请把 A 记录改成这台服务器的公网 IP。"
+             echo "    $REACH_ARG points at another server (${D_IPS}): point its A record at this server." ;;
+      nocert) echo "    $REACH_ARG 已指向这里，证书还在申请中（通常一两分钟）。稍后用浏览器打开 https://$REACH_ARG 看看；一直打不开请看：sudo $PREFIX/cli logs"
+              echo "    $REACH_ARG points here; its certificate is still being fetched (a minute or two). Try https://$REACH_ARG later; if it never opens: sudo $PREFIX/cli logs" ;;
+      *) echo "    从外面还连不上 https://$REACH_ARG（解析到 ${D_IPS:-未知}）。请检查：① A 记录是否指向这台服务器的公网 IP；② 云服务商的安全组/防火墙是否放行了 TCP 80 和 443。在中国大陆，没有备案的域名在 80/443 上会被拦截。"
+         echo "    https://$REACH_ARG cannot be reached from outside yet (it resolves to ${D_IPS:-nothing}). Check that its A record points at this server and that the provider's firewall allows TCP 80 and 443." ;;
+    esac
+    if [ "$D_STATE" != ok ]; then
+      echo "    运行端已经在运行，网址修好后会自己生效。不想等网址的话：用 Nebulium App 里“添加运行端”给出的安装命令（带安装码）在这台服务器上再运行一次，运行端会挂到你的账号、经中继连接，不需要网址，也不用开放任何端口；数据保留。"
+      echo "    The runtime is running and takes the name by itself once it works. Not to wait for it: run the install command the Nebulium app gives (with an install code) on this server; the runtime is then linked to your account and reached through the relay, with no name and no open port; the data stays."
+    fi ;;
 esac
 # The account mode needs no pairing code: the app gets its pairing through the handoff (and a code would land in a
 # startup script's log).
