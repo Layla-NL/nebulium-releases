@@ -650,6 +650,7 @@ WAS_ACTIVE=0
 rollback() {
   [ "$SWAPPED" -eq 1 ] && [ "$ROLLED_BACK" -eq 0 ] || return 0
   ROLLED_BACK=1
+  progress rollingBack
   if [ "$EXISTING" -eq 1 ] && [ -d "$PREFIX/app.prev" ] && [ -d "$PREFIX/node.prev" ]; then
     echo "install.sh: putting the previous version back" >&2
     systemctl stop "$UNIT" >/dev/null 2>&1 || true
@@ -684,9 +685,73 @@ upgrade_result() {
   version="$(sed -n 1p "$PREFIX/VERSION" 2>/dev/null || true)"
   [ "$(systemctl is-active "$UNIT" 2>/dev/null || true)" = active ] && running=true
   [ "$ROLLED_BACK" -eq 1 ] && back=true
-  printf '{"at":%s000,"ok":%s,"version":"%s","step":"%s","problem":"%s","rolledBack":%s,"running":%s}\n' \
-    "$(date +%s)" "$ok" "$version" "$STEP" "$PROBLEM" "$back" "$running" > "$file.tmp" 2>/dev/null \
+  # The step and the problem only when it failed: an upgrade that went well has neither (STEP and PROBLEM still hold
+  # the last step's defaults then, which a reader would take for what went wrong).
+  local failed=""
+  [ "$ok" = true ] || failed="$(printf ',"step":"%s","problem":"%s"' "$STEP" "$PROBLEM")"
+  printf '{"at":%s000,"ok":%s,"version":"%s"%s,"rolledBack":%s,"running":%s}\n' \
+    "$(date +%s)" "$ok" "$version" "$failed" "$back" "$running" > "$file.tmp" 2>/dev/null \
     && chown "$NAME:$NAME" "$file.tmp" 2>/dev/null && chmod 600 "$file.tmp" && mv -f "$file.tmp" "$file" || rm -f "$file.tmp"
+}
+# The home's log for its current run (since systemd last started it), where it says whether the sandbox came up; the
+# last five minutes when systemd does not tell the run's id.
+unit_log() {
+  local id
+  id="$(systemctl show -p InvocationID --value "$UNIT" 2>/dev/null || true)"
+  if [ -n "$id" ]; then journalctl _SYSTEMD_INVOCATION_ID="$id" --no-pager 2>/dev/null || true
+  else journalctl -u "$UNIT" --since "-5min" --no-pager 2>/dev/null || true; fi
+}
+# Whether the sandbox came up. Started now (RESTARTED=1): waited for up to a minute, its line can come a while after the
+# home answers. Left running (the same version run again): its line is from when it started, maybe long ago; it is
+# looked for once, and a log that no longer has it says nothing (the sandbox is not said to be down when it may be on).
+# The log is read whole, then searched: a `| grep -q` under pipefail fails whenever grep stops reading before
+# journalctl is done (SIGPIPE), even with the line there.
+check_sandbox() {
+  local box=0 tries=60 log
+  [ "${RESTARTED:-1}" -eq 1 ] || tries=1
+  for _ in $(seq 1 "$tries"); do
+    log="$(unit_log)"
+    case "$log" in *"bot box: on"*) box=1; break ;; *"bot box: off"*) box=2; break ;; esac
+    [ "$tries" -eq 1 ] || sleep 1
+  done
+  if [ "$box" -eq 1 ]; then say "sandbox: on"
+  elif [ "$box" -eq 2 ] || [ "${RESTARTED:-1}" -eq 1 ]; then echo "install.sh: WARNING: the sandbox did not come up; bots would run as the home's own user. See: journalctl -u $UNIT" >&2; fi
+}
+# What is said at the end for a home linked to the account and run again without an install code: upgraded, or the
+# very version already here left running (SAME=1); either way the phone is paired already. $1: how it is reached
+# (direct or relay), $2: its address.
+linked_again() {
+  if [ "${SAME:-0}" -eq 1 ]; then
+    if [ "$1" = direct ]; then echo "    这个版本已经装好并在运行，仍挂在你的账号下，网址 $2。App 会自己连上，不用重新配对。"; echo "    This version is already installed and running; still linked to your account at $2. The app reconnects by itself; no need to pair again."
+    else echo "    这个版本已经装好并在运行，仍挂在你的账号下，经中继连接。App 会自己连上，不用重新配对。"; echo "    This version is already installed and running; still linked to your account, reached through the relay. The app reconnects by itself; no need to pair again."; fi
+  elif [ "$1" = direct ]; then echo "    已升级，仍挂在你的账号下，网址 $2。App 会自己连上，不用重新配对。"; echo "    Upgraded; still linked to your account at $2. The app reconnects by itself; no need to pair again."
+  else echo "    已升级，仍挂在你的账号下，经中继连接。App 会自己连上，不用重新配对。"; echo "    Upgraded; still linked to your account, reached through the relay. The app reconnects by itself; no need to pair again."; fi
+}
+# How far an upgrade of a home already here has got, for the phone's progress bar while it runs
+# (nebulium/phone/upgrade-outcome.ts installerProgress): { stage, progress?, at } in a small file the home reads, taken
+# away as the installer ends. Writing it never stops nor fails the upgrade.
+progress() {
+  [ "${EXISTING:-0}" -eq 1 ] && [ -d "$DATA/data/nebulium" ] || return 0
+  local file="$DATA/data/nebulium/upgrade-progress.json"
+  { printf '{"stage":"%s"%s,"at":%s000}\n' "$1" "${2:+,\"progress\":$2}" "$(date +%s)" > "$file.tmp" \
+    && chown "$NAME:$NAME" "$file.tmp" && chmod 600 "$file.tmp" && mv -f "$file.tmp" "$file"; } 2>/dev/null || rm -f "$file.tmp" 2>/dev/null || true
+}
+# A download into $2, its progress said each second when the address tells its size (curl's own exit status kept).
+download_with_progress() {
+  local url=$1 out=$2 total pid size
+  shift 2
+  total="$(curl -fsIL --connect-timeout 10 --max-time 15 "$url" 2>/dev/null | tr -d '\r' | awk 'tolower($1) == "content-length:" { n = $2 } END { print n }' || true)"
+  progress downloading
+  curl "$@" -o "$out" "$url" &
+  pid=$!
+  if [[ "$total" =~ ^[0-9]+$ ]] && [ "$total" -gt 0 ]; then
+    while kill -0 "$pid" 2>/dev/null; do
+      size="$(wc -c 2>/dev/null < "$out" | tr -d " " || true)"
+      progress downloading "$(awk -v s="${size:-0}" -v t="$total" 'BEGIN { p = s / t; if (p > 1) p = 1; printf "%.3f", p }')"
+      sleep 1
+    done
+  fi
+  wait "$pid"
 }
 # Before an upgrade takes its place (the home stopped, the old program still there): the data folder, as it is, in one
 # archive under $DATA/upgrade-snapshots (beside the data, never in it; --purge takes it with the rest), named by the
@@ -738,6 +803,7 @@ finish() {
   code=$?
   [ "$code" -eq 0 ] || { report "$STEP" "$PROBLEM"; rollback; }
   if [ "$UNINSTALL" -ne 1 ]; then if [ "$code" -eq 0 ]; then upgrade_result true; else upgrade_result false; fi; fi
+  [ -z "${DATA:-}" ] || rm -f "$DATA/data/nebulium/upgrade-progress.json" 2>/dev/null || true
   [ -z "$WORK" ] || rm -rf "$WORK"
   exit "$code"
 }
@@ -785,7 +851,8 @@ else
       [[ "$LATEST" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]
     }
     fetch_bundle() {
-      curl -fL --retry 2 --connect-timeout 20 -o "$WORK/bundle.tar.gz" "$1" || return 1
+      download_with_progress "$1" "$WORK/bundle.tar.gz" -fL --retry 2 --connect-timeout 20 || return 1
+      progress verifying
       echo "$SHA256  $WORK/bundle.tar.gz" | sha256sum -c - >/dev/null 2>&1
     }
     read_list "$RELEASE_LIST" || read_list "$RELEASE_LIST_FALLBACK" \
@@ -798,7 +865,7 @@ else
   elif [[ "$BUNDLE" =~ ^https:// ]]; then
     command -v curl >/dev/null 2>&1 || die "curl is needed to download the bundle"
     say "downloading $BUNDLE"
-    curl -fL --retry 3 --connect-timeout 20 -o "$WORK/bundle.tar.gz" "$BUNDLE"
+    download_with_progress "$BUNDLE" "$WORK/bundle.tar.gz" -fL --retry 3 --connect-timeout 20
     if [ -z "$SHA256" ]; then
       # A checksum from beside the bundle catches a damaged download, not a replaced bundle; --sha256 does both.
       SHA256="$(curl -fsL --retry 3 --connect-timeout 20 "$BUNDLE.sha256" | awk '{print $1}' || true)"
@@ -810,6 +877,7 @@ else
     cp "$BUNDLE" "$WORK/bundle.tar.gz"
   fi
   if [ -n "$SHA256" ]; then
+    progress verifying
     [[ "$SHA256" =~ ^[0-9a-fA-F]{64}$ ]] || die "--sha256 takes 64 hex characters"
     echo "$SHA256  $WORK/bundle.tar.gz" | sha256sum -c - >/dev/null 2>&1 || die "the bundle's checksum does not match"
   fi
@@ -1050,8 +1118,10 @@ if [ "$SAME" -eq 1 ]; then
   say "Nebulium $(sed -n 1p "$PREFIX/VERSION") is already installed and running here: it is left running"
 else
   SWAPPED=1
-  if [ "$WAS_ACTIVE" -eq 1 ]; then say "stopping the running home to upgrade it"; systemctl stop "$UNIT"; fi
+  if [ "$WAS_ACTIVE" -eq 1 ]; then progress stopping; say "stopping the running home to upgrade it"; systemctl stop "$UNIT"; fi
+  progress backingUp
   snapshot_data
+  progress installing
   for part in app node; do
     [ ! -e "$PREFIX/$part" ] || mv "$PREFIX/$part" "$PREFIX/$part.prev"
     mv "$PREFIX/$part.new" "$PREFIX/$part"
@@ -1213,6 +1283,7 @@ if [ -n "$CLAIM" ]; then
   chown "$NAME:$NAME" "$CLAIM_FILE"
 fi
 step start start_failed
+progress starting
 # Said before the home starts: once it runs it reports its own steps (claim, address, …), which must come after this.
 report start
 systemctl daemon-reload
@@ -1224,10 +1295,12 @@ if [ "$SANDBOX" -eq 1 ]; then
   systemctl enable --quiet "$HOST_ADMIN_UNIT.service" && systemctl restart "$HOST_ADMIN_UNIT.service" \
     || echo "install.sh: WARNING: the administrator helper did not start; Agents cannot run commands as administrator. See: journalctl -u $HOST_ADMIN_UNIT" >&2
 fi
+RESTARTED=0
 if [ "$SAME" -eq 1 ] && [ -f "$PREFIX/unit.prev" ] && cmp -s "$UNIT_FILE" "$PREFIX/unit.prev"; then
   : # left running (above): nothing of it changed
 else
   systemctl restart "$UNIT"
+  RESTARTED=1
 fi
 
 # Ready means: this unit is running, and the program answering on the port is one of this unit's own processes.
@@ -1248,16 +1321,8 @@ if [ "$READY" -ne 1 ]; then
 fi
 
 if [ "$SANDBOX" -eq 1 ]; then
-  # The server says in its log whether the sandbox came up, which can take a while after it answers on its port. The
-  # log is read whole, then searched: a `| grep -q` under pipefail fails whenever grep stops reading before journalctl
-  # is done (SIGPIPE), even with the line there.
-  BOX=0
-  for _ in $(seq 1 60); do
-    BOX_LOG="$(journalctl -u "$UNIT" --since "-5min" --no-pager 2>/dev/null || true)"
-    case "$BOX_LOG" in *"bot box: on"*) BOX=1; break ;; *"bot box: off"*) break ;; esac
-    sleep 1
-  done
-  if [ "$BOX" -eq 1 ]; then say "sandbox: on"; else echo "install.sh: WARNING: the sandbox did not come up; bots would run as the home's own user. See: journalctl -u $UNIT" >&2; fi
+  # The server says in its log whether the sandbox came up (check_sandbox, above).
+  check_sandbox
 fi
 
 # The home's own command line, as the home's own user; what the home prints as "run this" names it.
@@ -1309,8 +1374,7 @@ if [ "$REACH" = account ]; then
     *)
       # An upgrade (no --claim): her phone is paired already; nothing to finish in the app.
       if [ -z "$CLAIM" ] && [ "$EXISTING" -eq 1 ]; then
-        if [ "$R_VIA" = direct ]; then echo "    已升级，仍挂在你的账号下，网址 $R_ADDRESS。App 会自己连上，不用重新配对。"; echo "    Upgraded; still linked to your account at $R_ADDRESS. The app reconnects by itself; no need to pair again."
-        else echo "    已升级，仍挂在你的账号下，经中继连接。App 会自己连上，不用重新配对。"; echo "    Upgraded; still linked to your account, reached through the relay. The app reconnects by itself; no need to pair again."; fi
+        linked_again "$R_VIA" "$R_ADDRESS"
       elif [ "$R_VIA" = direct ]; then echo "    已挂到你的账号，网址 $R_ADDRESS。回到 Nebulium App 即可完成配对。"; echo "    Linked to your account at $R_ADDRESS. Open the Nebulium app to finish pairing."
       elif [ "$R_VIA" = relay ]; then echo "    已挂到你的账号，经中继连接。回到 Nebulium App 即可完成配对。"; echo "    Linked to your account, reached through the relay. Open the Nebulium app to finish pairing."
       else echo "    运行端已启动，正在后台挂到你的账号，完成后 App 会显示。"; echo "    The runtime is running and still linking itself to your account; the app shows it once done."; fi ;;
