@@ -18,7 +18,7 @@
 # the bundle in /opt/<name>, keeps data in /var/lib/<name>, writes one systemd unit, starts it, and prints a pairing
 # code. It never touches another service, a firewall, or ports it was not given, and it refuses a name whose user,
 # folders or unit already exist and are not its own. For the Agents' browser (unless --no-browser) it also installs
-# Chrome's system libraries and fonts with apt and puts a root-owned Chrome for Testing in /opt/<name>/browser (pinned
+# Chrome's system libraries and fonts and Xvfb (its virtual screen) with apt and puts a root-owned Chrome for Testing in /opt/<name>/browser (pinned
 # by SHA-256; from dl.nebulium.ai, else npmmirror, else Google), with the AppArmor rule that lets that one Chrome use its
 # sandbox on Ubuntu 23.10 and later; the home fetches its browser engine itself. For an Agent's own desktop (unless
 # --no-desktop) it puts a pinned podman of the home's own in /opt/<name>/podman and gives the home's user subordinate
@@ -58,6 +58,9 @@ SHA256=""
 SANDBOX=""
 UNINSTALL=0
 HOST_PREP=0
+# (#277 round 11, Codex 3) Run by the upgrade's own unit as it ends (phone/runtime-care.ts installerCommand: ExecStopPost):
+# this run's attempt, cut off before its end, put back (recover_attempts; round 12: any of the home's cut off).
+RECOVER=0
 PURGE=0
 PAIR=1
 RELAY_ONLY=""
@@ -69,6 +72,154 @@ ACCOUNT_URL="${NEB_ACCOUNT_URL:-https://account.nebulium.ai}"
 # How far it got, and what to tell the account service if it stops here (the account mode only).
 STEP=prepare
 PROBLEM=internal
+# (#277 round 9, 10, 11) The nightly upgrade (NEB_UPGRADE_NIGHTLY=1) is the runtime's own doing: it starts this on a quiet
+# moment (nebulium/phone/nightly-installer.ts), and holds new calls back only from the home's stop to the commit (round
+# 11, Codex 2): the download, the unpacking and the staging run with calls taken as usual. At the stop this asks for the
+# hold (hold_get: <data>/nebulium/call-hold-ask.json, why "stop"), and the runtime answers on a quiet moment by holding
+# new calls back and writing so to call-hold.json (the home, the attempt, its unit, the deadline, one line); a runtime
+# started again meanwhile (crashed, restarted, the new version on trial) reads that file and holds them back too. This
+# stops or restarts the home only with that hold in place (hold_ok: the file there, naming this home and this attempt,
+# its deadline at least HOLD_MARGIN_S ahead), else, its answer not come within HOLD_WAIT_S, it is put off (busy) with
+# nothing changed and the runtime tries again. Just before the new version starts its deadline is moved on HOLD_RENEW_S
+# from then (hold_renew); not written, it is not started. (round 12, rules 2 and 3) A rollback stops a home only under
+# the hold when that home runs (hold_back: one failed or inactive has no process and no call, and is put back at once);
+# it asks again (why "rollback": given only with no call going on) and waits for that call to end, the new version
+# serving it meanwhile, (round 15) ROLLBACK_WAIT_S at the most: a call lasting longer is cut then. Committed, put back
+# or put off, it takes the file away (release_hold): calls are taken. Once the runtime has put its hold in place it
+# never takes it back early (nightly-installer.ts): switched off after that, this upgrade still goes on to its end.
+#   (round 11, Codex 1) One clock for both: the machine's own since its boot (UPTIME_FILE), the boot named in the file
+# (BOOT_ID_FILE: a hold of another boot is none); the wall clock's deadline only where the runtime had no such clock.
+# The runtime starts the nightly upgrade only with an installer that says this line (NIGHTLY_PROTOCOL).
+NIGHTLY_PROTOCOL=hold-ask-2
+NIGHTLY=0
+[ "${NEB_UPGRADE_NIGHTLY:-}" != 1 ] || NIGHTLY=1
+HOLD_MARGIN_S=300
+HOLD_BACK_S=180
+HOLD_RENEW_S=600
+HOLD_WAIT_S=600
+# (round 15) A rollback's wait for a call: well inside its unit's TimeoutStopSec=15min (runtime-care.ts), so --recover ends.
+ROLLBACK_WAIT_S=600
+HOLD_FILE=""
+HOLD_ASK=""
+UPTIME_FILE=/proc/uptime
+BOOT_ID_FILE=/proc/sys/kernel/random/boot_id
+# The machine's boot, and the milliseconds since it (both as nightly-installer.ts reads them).
+boot_id() {
+  local id
+  id="$(head -c 64 "$BOOT_ID_FILE" 2>/dev/null | tr -d '\n')" || return 1
+  [[ "$id" =~ ^[0-9a-f-]{1,64}$ ]] || return 1
+  echo "$id"
+}
+up_ms() {
+  local up
+  up="$(head -c 64 "$UPTIME_FILE" 2>/dev/null)" || return 1
+  [[ "$up" =~ ^([0-9]{1,12})\.([0-9]{2}) ]] || return 1
+  echo $(( 10#${BASH_REMATCH[1]} * 1000 + 10#${BASH_REMATCH[2]} * 10 ))
+}
+# The hold's line as the runtime wrote it, when it is this attempt's of this home (a link, or anything else, is not).
+# (round 15) Only one the home's own user owns, as the runtime and hold_renew write it: one root's, say, is none.
+hold_line() {
+  local held
+  [ -n "$HOLD_FILE" ] && [ -f "$HOLD_FILE" ] && [ ! -L "$HOLD_FILE" ] || return 1
+  [ -n "$(find "$HOLD_FILE" -maxdepth 0 -user "$NAME" 2>/dev/null)" ] || return 1
+  held="$(head -c 512 "$HOLD_FILE" 2>/dev/null)" || return 1
+  [[ "$held" =~ \"home\":\"([^\"]*)\" ]] && [ "${BASH_REMATCH[1]}" = "$NAME" ] || return 1
+  [[ "$held" =~ \"attempt\":([0-9]{1,16})[,}] ]] && [ "${BASH_REMATCH[1]}" = "${NEB_UPGRADE_ATTEMPT:-}" ] || return 1
+  echo "$held"
+}
+# The hold in place for $1 seconds more (HOLD_MARGIN_S by default).
+hold_ok() {
+  [ "$NIGHTLY" -eq 1 ] || return 0
+  local held margin="${1:-$HOLD_MARGIN_S}" until now
+  held="$(hold_line)" || return 1
+  if [[ "$held" =~ \"boot\":\"([0-9a-f-]{1,64})\" ]]; then
+    [ "$(boot_id || true)" = "${BASH_REMATCH[1]}" ] || return 1
+    [[ "$held" =~ \"upUntil\":([0-9]{1,16})[,}] ]] || return 1
+    until="${BASH_REMATCH[1]}"
+    now="$(up_ms)" || return 1
+    # Its status said in so many words: bash 5.2 gives a bare return run from the EXIT trap (the rollback's) the trap's.
+    [ $(( (until - now) / 1000 )) -ge "$margin" ] && return 0
+    return 1
+  fi
+  [[ "$held" =~ \"until\":([0-9]{1,16})[,}] ]] || return 1
+  until="${BASH_REMATCH[1]}"
+  now="$(date +%s)" && [[ "$now" =~ ^[0-9]+$ ]] || return 1
+  [ $((until / 1000 - now)) -ge "$margin" ]
+}
+# (round 11, Codex 2) The hold for $1 (stop, rollback), in place for $2 seconds more: asked of the runtime when it is not
+# (the ask taken away again however it ends), its answer waited for HOLD_WAIT_S at the most.
+hold_ask() {
+  [ -n "$HOLD_ASK" ] || return 1
+  { printf '{"home":"%s","attempt":%s,"unit":"%s-upgrade-%s","why":"%s"}\n' "$NAME" "${NEB_UPGRADE_ATTEMPT:-0}" "$NAME" "${NEB_UPGRADE_ATTEMPT:-0}" "$1" > "$HOLD_ASK.$$.tmp" \
+    && chown "$NAME:$NAME" "$HOLD_ASK.$$.tmp" && chmod 600 "$HOLD_ASK.$$.tmp" && mv -f "$HOLD_ASK.$$.tmp" "$HOLD_ASK"; } 2>/dev/null || { rm -f "$HOLD_ASK.$$.tmp"; return 1; }
+}
+hold_get() {
+  [ "$NIGHTLY" -eq 1 ] || return 0
+  local waited=0
+  ! hold_ok "$2" || return 0
+  hold_ask "$1" || return 1
+  say "waiting for the runtime to hold new calls back (a call going on ends first)"
+  while [ "$waited" -lt "$HOLD_WAIT_S" ]; do
+    sleep 1
+    waited=$((waited + 1))
+    if hold_ok "$2"; then rm -f "$HOLD_ASK"; return 0; fi
+  done
+  rm -f "$HOLD_ASK"
+  return 1
+}
+# (round 12, rules 2 and 3) Before a rollback stops the home: the hold, only when the home runs (active, activating, any
+# state but failed and inactive, one not read among them: it may have a call); one failed or inactive has no process and
+# no call, and is put back at once. Asked for (why "rollback") and waited for while a call goes on, the new version
+# serving it meanwhile; (round 15) ROLLBACK_WAIT_S at the most, then put back anyway, the call cut (said in one line).
+# This run's unit cut off as it waits, --recover goes on with it, and so does the next installation (rule 4). The home
+# stopping by itself meanwhile: nothing to wait for.
+home_down() { case "$(systemctl is-active "$UNIT" 2>/dev/null || true)" in failed|inactive) return 0 ;; esac; return 1; }
+hold_back() {
+  [ "$NIGHTLY" -eq 1 ] || return 0
+  local waited=0
+  if home_down || hold_ok "$HOLD_BACK_S"; then return 0; fi
+  say "waiting for a call going on to end before the version before is put back"
+  until home_down || hold_ok "$HOLD_BACK_S"; do
+    [ "$waited" -lt "$ROLLBACK_WAIT_S" ] || { echo "install.sh: a call still going on after $ROLLBACK_WAIT_S seconds: putting the version before back anyway (the call is cut)" >&2; break; }
+    [ -f "$HOLD_ASK" ] || hold_ask rollback || true
+    sleep 1
+    waited=$((waited + 1))
+  done
+  rm -f "$HOLD_ASK"
+}
+# The home down (seen stopped) and the new version about to start (round 11: after the snapshot and the units): its start
+# and checks get HOLD_RENEW_S under the hold from now, on both clocks (nothing of the home runs to read it meanwhile; the
+# new version reads it as it starts). Never shortened. Not written: says so (1), and the run goes no further.
+hold_renew() {
+  [ "$NIGHTLY" -eq 1 ] || return 0
+  local held unit boot up now line
+  held="$(hold_line)" || return 1
+  ! hold_ok "$HOLD_RENEW_S" || return 0
+  [[ "$held" =~ \"unit\":\"([A-Za-z0-9@._-]{1,128})\" ]] || return 1
+  unit="${BASH_REMATCH[1]}"
+  now="$(date +%s)" && [[ "$now" =~ ^[0-9]+$ ]] || return 1
+  line="{\"home\":\"$NAME\",\"attempt\":$NEB_UPGRADE_ATTEMPT,\"unit\":\"$unit\""
+  if boot="$(boot_id)" && up="$(up_ms)"; then line="$line,\"boot\":\"$boot\",\"upUntil\":$((up + HOLD_RENEW_S * 1000))"; fi
+  line="$line,\"until\":$(((now + HOLD_RENEW_S) * 1000))}"
+  { printf '%s\n' "$line" > "$HOLD_FILE.$$.tmp" && chown "$NAME:$NAME" "$HOLD_FILE.$$.tmp" && chmod 600 "$HOLD_FILE.$$.tmp" && mv -f "$HOLD_FILE.$$.tmp" "$HOLD_FILE"; } 2>/dev/null || { rm -f "$HOLD_FILE.$$.tmp"; return 1; }
+}
+release_hold() {
+  [ "$NIGHTLY" -eq 1 ] || return 0
+  [ -z "$HOLD_ASK" ] || ! grep -q "\"attempt\":${NEB_UPGRADE_ATTEMPT:-x}[,}]" "$HOLD_ASK" 2>/dev/null || rm -f "$HOLD_ASK"
+  hold_line >/dev/null || return 0
+  rm -f "$HOLD_FILE"
+}
+# (round 11, Codex 3) How far this run has got, in its attempt's folder (state, numbers only), for --recover to put back
+# what it changed should the run be cut off: its unit stopped or killed.
+# (round 12, rule 4) marked says whether it was written: before the home is stopped, its unit put in place or the home
+# started, the run goes no further when it was not (--recover would not know to put that back).
+marked() {
+  [ -n "${ATTEMPT:-}" ] && [ -d "$ATTEMPT" ] || return 0
+  { printf 'ATTEMPT_ID=%s\nNIGHTLY=%s\nEXISTING=%s\nWAS_ACTIVE=%s\nSAME=%s\nSWAPPED=%s\nSTOP_ASKED=%s\nSTOPPED=%s\nUNIT_PUT=%s\nSTARTING=%s\nENDED=%s\n' \
+    "${NEB_UPGRADE_ATTEMPT:-0}" "$NIGHTLY" "${EXISTING:-0}" "${WAS_ACTIVE:-0}" "${SAME:-0}" "${SWAPPED:-0}" "${STOP_ASKED:-0}" "${STOPPED:-0}" "${UNIT_PUT:-0}" "${STARTING:-0}" "${ENDED:-0}" \
+    > "$ATTEMPT/state.tmp" && mv -f "$ATTEMPT/state.tmp" "$ATTEMPT/state"; } 2>/dev/null
+}
+mark() { marked || true; }
 
 # Where a release comes from when no bundle is given. NEB_* variables point an installation at a mirror.
 RELEASE_LIST="${NEB_RELEASE_LIST:-https://nebulium.ai/runtime/latest.txt}"
@@ -101,13 +252,14 @@ step() { STEP="$1"; PROBLEM="${2:-internal}"; }
 
 # >>> browser-host (nebulium/hands/install-browser.test.ts runs this block alone, with a stand-in apt)
 # The system packages the Agents' browser needs (nebulium/hands/host-packages.ts BROWSER_HOST_PACKAGES, the test keeps
-# the two the same): Chrome's libraries and fonts, and unzip. Each entry is the names to try in order (Ubuntu 24.04 and
-# Debian 13 renamed some with t64). It is also all that --host-prep ever installs.
+# the two the same): Chrome's libraries and fonts, xvfb (the virtual screen Chrome runs headed on, 2026-12-11), and
+# unzip. Each entry is the names to try in order (Ubuntu 24.04 and Debian 13 renamed some with t64). It is also all
+# that --host-prep ever installs.
 BROWSER_PACKAGES=(
   "libnss3" "libglib2.0-0t64 libglib2.0-0" "libatk1.0-0t64 libatk1.0-0" "libatk-bridge2.0-0t64 libatk-bridge2.0-0"
   "libatspi2.0-0t64 libatspi2.0-0" "libdbus-1-3" "libx11-6" "libxcb1" "libxcomposite1" "libxdamage1" "libxext6"
   "libxfixes3" "libxrandr2" "libxkbcommon0" "libgbm1" "libasound2t64 libasound2" "libexpat1"
-  "fonts-liberation" "fonts-noto-color-emoji" "fonts-noto-cjk" "libcups2t64 libcups2" "libcairo2" "libpango-1.0-0" "unzip"
+  "fonts-liberation" "fonts-noto-color-emoji" "fonts-noto-cjk" "libcups2t64 libcups2" "libcairo2" "libpango-1.0-0" "xvfb" "unzip"
 )
 BROWSER_PACKAGES_FAILED=""
 APT_READ=0
@@ -139,8 +291,8 @@ browser_libraries() {
   # shellcheck disable=SC2086 # the names are words of our own list
   if LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq $wanted; then
     BROWSER_PACKAGES_FAILED="${unknown# }"
-    [ -z "$unknown" ]
-    return
+    [ -z "$unknown" ] && return 0
+    return 1
   fi
   echo "install.sh: installing them together failed (apt said why above); trying one at a time" >&2
   local failed="$unknown"
@@ -384,6 +536,8 @@ set_reach() {
   [ "$REACH_SET" -eq 0 ] || die "choose one of --domain, --tailscale, --lan, --public-url, --local-only, --claim"; REACH_SET=1; REACH="$1"; REACH_ARG="${2:-}"
 }
 
+# The arguments as given, for running the whole of it again under the lock (install_locked).
+ARGS=("$@")
 while [ $# -gt 0 ]; do
   case "$1" in
     --name) NAME="${2:?--name needs a value}"; shift 2 ;;
@@ -408,6 +562,7 @@ while [ $# -gt 0 ]; do
     --no-pair) PAIR=0; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --host-prep) HOST_PREP=1; shift ;;
+    --recover) RECOVER=1; shift ;;
     --purge) PURGE=1; shift ;;
     -h|--help) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option: $1 (see --help)" ;;
@@ -431,6 +586,37 @@ fi
 LOG="/var/log/$NAME-install.log"
 step prepare not_root
 [ "$(id -u)" -eq 0 ] || { report prepare not_root; die "run it as root (sudo bash install.sh …)"; }
+# (#277 round 9) One installation of a home at a time, from before anything of it is read to its very end (its state,
+# the system's steps, the swap, the rollback, the units, the result): all of it run again under flock, which holds the
+# lock itself (-o: nothing this run starts, a program left running included, keeps it). In /run, root's alone. Hers
+# waits for one running; the nightly one does not: it is put off (busy) before anything is touched. Read from a pipe
+# (round 10): the same lock, held by this shell. No flock here (util-linux): hers goes on as before, the nightly one is
+# put off.
+INSTALL_LOCK="/run/$NAME-install.lock"
+SELF="${BASH_SOURCE[0]:-}"
+LOCK_BUSY=0
+install_locked() {
+  [ -z "${NEB_INSTALL_LOCKED:-}" ] || return 0
+  local code=0
+  if ! command -v flock >/dev/null 2>&1; then [ "$NIGHTLY" -eq 0 ] || LOCK_BUSY=1; return 0; fi
+  # (#277 round 10) Read from a pipe, nothing to run again: this very shell holds the lock to its end (what it starts
+  # ends before it does: the home and the helpers are systemd's).
+  if [ ! -f "$SELF" ]; then
+    [ "$NIGHTLY" -eq 0 ] || { LOCK_BUSY=1; return 0; }
+    exec 9>>"$INSTALL_LOCK"
+    flock -n 9 || { echo "==> another installation of $NAME is running: this one waits for it to end"; flock 9; }
+    return 0
+  fi
+  NEB_INSTALL_LOCKED=1 flock -n -E 75 -o "$INSTALL_LOCK" "$BASH" "$SELF" "$@" || code=$?
+  if [ "$code" -eq 75 ]; then
+    [ "$NIGHTLY" -eq 0 ] || { LOCK_BUSY=1; return 0; }
+    echo "==> another installation of $NAME is running: this one waits for it to end"
+    code=0
+    NEB_INSTALL_LOCKED=1 flock -o "$INSTALL_LOCK" "$BASH" "$SELF" "$@" || code=$?
+  fi
+  exit "$code"
+}
+[ "$HOST_PREP" -eq 1 ] || [ "$RECOVER" -eq 1 ] || install_locked ${ARGS[@]+"${ARGS[@]}"}
 # Everything from here on is kept in the log as well (a startup script has nobody watching its output).
 touch "$LOG" && chmod 600 "$LOG" && exec > >(tee -a "$LOG") 2>&1
 echo "==> $(date -u '+%Y-%m-%d %H:%M:%S UTC') install.sh $([ -n "$CLAIM" ] && echo '--claim …' || echo "$REACH")"
@@ -444,6 +630,8 @@ step prepare internal
 
 PREFIX="/opt/$NAME"
 DATA="/var/lib/$NAME"
+HOLD_FILE="$DATA/data/nebulium/call-hold.json"
+HOLD_ASK="$DATA/data/nebulium/call-hold-ask.json"
 UNIT="$NAME-runtime.service"
 UNIT_FILE="/etc/systemd/system/$UNIT"
 ENV_DIR="/etc/$NAME"
@@ -552,6 +740,26 @@ remove_auto_upgrade_timer() {
 
 ours() { [ -f "$MANIFEST" ] && [ ! -L "$MANIFEST" ] && [ "$(stat -c %u "$MANIFEST")" = 0 ] && [ "$(sed -n 1p "$MANIFEST")" = "$MANIFEST_MARK" ]; }
 manifest_value() { sed -n "s/^$1=//p" "$MANIFEST" 2>/dev/null | head -n 1; }
+# (#277 round 12, rule 4) The manifest written whole or not at all: a file of its own put in its place (stdin).
+manifest_write() { cat > "$MANIFEST.tmp" && chmod 640 "$MANIFEST.tmp" && chown root:"$NAME" "$MANIFEST.tmp" && mv -f "$MANIFEST.tmp" "$MANIFEST"; }
+# (#277 round 12, rule 4) A manifest cut short (written in place by a run killed as it wrote it, as installers did before
+# round 12; a disk that filled): root's own file still, it is put back from the copy kept by that run's attempt (its run
+# over, not ENDED), so the home is still found ours and what that run changed can be put back.
+manifest_mended() {
+  local one pid
+  [ -f "$MANIFEST" ] && [ ! -L "$MANIFEST" ] && [ "$(stat -c %u "$MANIFEST")" = 0 ] || return 1
+  for one in "$PREFIX"/.attempt.*; do
+    [ -f "$one/manifest.prev" ] && [ -f "$one/state" ] && ! grep -qx "ENDED=1" "$one/state" || continue
+    pid="$(cat "$one/pid" 2>/dev/null || true)"
+    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then continue; fi
+    [ "$(sed -n 1p "$one/manifest.prev")" = "$MANIFEST_MARK" ] || continue
+    manifest_write < "$one/manifest.prev" || return 1
+    echo "install.sh: the install settings were cut short by an upgrade cut off; put back from $one" >&2
+    ours && return 0
+    return 1
+  done
+  return 1
+}
 
 if [ "$HOST_PREP" -eq 1 ]; then
   ours || die "no Nebulium home named '$NAME' was installed by this installer"
@@ -592,7 +800,7 @@ fi
 
 # --- a name is ours, or free; never someone else's ---
 EXISTING=0
-if ours; then
+if ours || manifest_mended; then
   EXISTING=1
 else
   for taken in "$PREFIX" "$DATA" "$ENV_DIR" "$UNIT_FILE"; do
@@ -640,27 +848,115 @@ case "$(uname -m)" in
   *) step prepare unsupported_system; die "unsupported processor: $(uname -m)" ;;
 esac
 
+# The previous installer stays in place until the new home is healthy. In an unattended upgrade Bash is reading
+# that very file: copying onto it would truncate the open file and Bash would continue reading at the old offset.
+# A temporary file in the same directory lets rename replace the path without changing either open inode.
+put_installer() {
+  local incoming="$1" destination="$2" staged
+  [ ! "$incoming" -ef "$destination" ] || return 0
+  staged="$(mktemp "${destination}.new.XXXXXX")" || return 1
+  if ! install -o root -g root -m 755 "$incoming" "$staged" || ! mv -fT -- "$staged" "$destination"; then
+    rm -f -- "$staged"
+    return 1
+  fi
+}
+
 # --- the bundle: beside this script, a file, or an address ---
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
 WORK=""
+POSTPONED=0
+# (#277 round 8) This attempt's own folder. (round 9) The stop asked for, and seen; the rollback begun; the unit changed.
+ATTEMPT=""
+STOP_ASKED=0
+STOPPED=0
+ROLLING=0
+UNIT_CHANGED=1
 SWAPPED=0
 ROLLED_BACK=0
+# (#277 round 10) The unit written where systemd reads it (the very version run again: unit_put); how much a rollback put
+# back (untouched: nothing was changed; all; partial, and what not: NOT_BACK), for the result to say it as it is.
+UNIT_PUT=0
+RESTORED=untouched
+NOT_BACK=""
+BUSY_SAID="another installation of this home is running, or it could not be stopped in time: not upgraded now; the nightly upgrade tries again shortly"
 WAS_ACTIVE=0
+# (#277 round 11) The home started by this run (the new version on trial, or the very version on its new unit); this
+# run's end reached (committed, or its failure dealt with): both kept in the attempt's state (mark) for --recover.
+STARTING=0
+ENDED=0
 
+# (2026-12-11, Mind 2.0) The version before put back: Nebulium Mind's databases too, as they were before the upgrade.
+# The new version's Mind may have opened them already and written them in a way the one put back cannot read (Mind 2.0's
+# transcript.db: data version 3, which a Mind before it refuses), and the home would run without its memory and inner
+# state. The new version copied them, before its Mind opened them, into mind-backups/<its Mind's version>-<time>/
+# (nebulium/mind-bridge/installed.ts prepareData); a copy made since this upgrade began ($2) is put back, and what was
+# there is moved aside into mind-backups/rolled-back-<time>/, nothing deleted (mind-data.json too: the record of what was
+# backed up for that version, so the next upgrade backs up again). No such copy: its Mind never opened them.
+MIND_FILES="inner.db inner.db-wal inner.db-shm memory.db memory.db-wal memory.db-shm transcript.db transcript.db-wal transcript.db-shm"
+MIND_FILES="$MIND_FILES mind-forget-pending.json mind-forget-agents-pending.json mind-retry.json mind-resend.json"
+mind_data_back() {
+  local neb="$1" began="$2" made aside stage name
+  [ -f "$began" ] && [ -d "$neb/mind-backups" ] || return 0
+  made="$(find "$neb/mind-backups" -mindepth 1 -maxdepth 1 -type d -newer "$began" ! -name 'rolled-back-*' ! -name '.*' 2>/dev/null | sort | head -n 1)"
+  [ -n "$made" ] || return 0
+  aside="$neb/mind-backups/rolled-back-$(date -u +%Y%m%d-%H%M%S)"
+  stage="$neb/mind-backups/.putting-back"
+  rm -rf "$stage" && mkdir -p "$stage" "$aside" || return 1
+  for name in $MIND_FILES; do [ ! -e "$made/$name" ] || cp -p "$made/$name" "$stage/$name" || { rm -rf "$stage"; return 1; }; done
+  for name in $MIND_FILES mind-data.json; do [ ! -e "$neb/$name" ] || mv -f "$neb/$name" "$aside/$name" || return 1; done
+  for name in $MIND_FILES; do [ ! -e "$stage/$name" ] || mv -f "$stage/$name" "$neb/$name" || return 1; done
+  rm -rf "$stage"
+  mv "$made" "$aside/" 2>/dev/null || true
+  [ -z "${NAME:-}" ] || chown "$NAME:$NAME" "$aside" 2>/dev/null || true
+  echo "install.sh: Nebulium Mind's data put back as it was before the upgrade; what the new version left is in $aside" >&2
+}
 rollback() {
-  [ "$SWAPPED" -eq 1 ] && [ "$ROLLED_BACK" -eq 0 ] || return 0
-  ROLLED_BACK=1
+  { [ "$SWAPPED" -eq 1 ] || [ "${UNIT_PUT:-0}" -eq 1 ]; } && [ "$ROLLING" -eq 0 ] || return 0
+  ROLLING=1
   progress rollingBack
-  if [ "$EXISTING" -eq 1 ] && [ -d "$PREFIX/app.prev" ] && [ -d "$PREFIX/node.prev" ]; then
+  local back=1 part
+  # Stopped short of the stop, with nothing moved: the home runs on as it was; only a unit written for it goes back.
+  if [ "$EXISTING" -eq 1 ] && [ "$STOP_ASKED" -eq 0 ] && [ ! -e "$ATTEMPT/app.prev" ] && [ ! -e "$ATTEMPT/node.prev" ]; then
+    if [ "$UNIT_PUT" -eq 1 ] && [ -f "$ATTEMPT/unit.prev" ]; then
+      { cp -f "$ATTEMPT/unit.prev" "$UNIT_FILE" && systemctl daemon-reload; } || { back=0; NOT_BACK="unit"; }
+      # (#277 round 12, rule 4) All put back only once the home it left running is seen answering (home_ready).
+      [ "$back" -eq 0 ] || [ "$WAS_ACTIVE" -eq 0 ] || home_ready || { back=0; NOT_BACK="start"; }
+      RESTORED=all; [ "$back" -eq 1 ] || RESTORED=partial
+    fi
+    [ "$back" -eq 0 ] || ROLLED_BACK=1
+    return 0
+  fi
+  if [ "$EXISTING" -eq 1 ]; then
+    # (#277 round 11, Codex 2; round 12, rules 2 and 3) A home that runs (the new version on trial, the very version on
+    # its new unit, one that did not stop) may have a call: stopped again only under the runtime's hold, waited for until
+    # that call has ended, (round 15) ROLLBACK_WAIT_S at the most (hold_back). One failed or inactive is put back at once.
+    hold_back
     echo "install.sh: putting the previous version back" >&2
+    # (#277 round 9) Nothing put back under a home still running: the stop asked again, and seen (home_stopped). Not
+    # seen: what is there stays, said as not put back.
     systemctl stop "$UNIT" >/dev/null 2>&1 || true
-    for part in app node; do rm -rf "${PREFIX:?}/$part"; mv "$PREFIX/$part.prev" "$PREFIX/$part"; done
-    [ ! -f "$PREFIX/VERSION.prev" ] || mv -f "$PREFIX/VERSION.prev" "$PREFIX/VERSION"
-    [ ! -f "$PREFIX/unit.prev" ] || cp -f "$PREFIX/unit.prev" "$UNIT_FILE"
-    [ ! -f "$PREFIX/manifest.prev" ] || cp -f "$PREFIX/manifest.prev" "$MANIFEST"
-    rm -f "$PREFIX/unit.prev" "$PREFIX/manifest.prev"
+    if ! home_stopped; then
+      for part in app node; do [ ! -e "$ATTEMPT/$part.prev" ] || NOT_BACK="$NOT_BACK $part"; done
+      [ "$UNIT_PUT" -eq 0 ] || NOT_BACK="$NOT_BACK unit"
+      if [ -n "$NOT_BACK" ]; then RESTORED=partial; echo "install.sh: the home did not stop, so the previous version was not put back (it is in $ATTEMPT); run: sudo bash $PREFIX/install.sh" >&2; else ROLLED_BACK=1; fi
+      return 0
+    fi
+    # Each part moved aside (swap_in: its .prev in this attempt's folder), whatever came after: a halfway swap too. A step
+    # that fails is said, the rest still done (finish runs this without set -e), and the result names it.
+    for part in app node; do
+      [ ! -e "$ATTEMPT/$part.prev" ] || { rm -rf "${PREFIX:?}/$part" && mv "$ATTEMPT/$part.prev" "$PREFIX/$part"; } || { back=0; NOT_BACK="$NOT_BACK $part"; echo "install.sh: $PREFIX/$part could not be put back; it is in $ATTEMPT/$part.prev" >&2; }
+    done
+    mind_data_back "$DATA/data/nebulium" "$ATTEMPT/began" || { back=0; NOT_BACK="$NOT_BACK mind"; echo "install.sh: Nebulium Mind's data could not be put back as it was before the upgrade; the copy is in $DATA/data/nebulium/mind-backups" >&2; }
+    [ ! -f "$ATTEMPT/VERSION.prev" ] || cp -f "$ATTEMPT/VERSION.prev" "$PREFIX/VERSION" || { back=0; NOT_BACK="$NOT_BACK version"; }
+    [ ! -f "$ATTEMPT/unit.prev" ] || cp -f "$ATTEMPT/unit.prev" "$UNIT_FILE" || { back=0; NOT_BACK="$NOT_BACK unit"; }
+    [ ! -f "$ATTEMPT/manifest.prev" ] || cp -f "$ATTEMPT/manifest.prev" "$MANIFEST" || { back=0; NOT_BACK="$NOT_BACK settings"; }
     systemctl daemon-reload || true
-    if [ "$WAS_ACTIVE" -eq 1 ]; then systemctl restart "$UNIT" >/dev/null 2>&1 || echo "install.sh: the previous version did not restart; see: journalctl -u $UNIT" >&2; fi
+    # (#277 round 11, Codex 3) Started again when it ran, or was starting, as the upgrade began, or is to run at boot;
+    # all put back only once it is seen running and answering (home_ready).
+    if [ "$WAS_ACTIVE" -eq 1 ] || systemctl is-enabled --quiet "$UNIT" 2>/dev/null; then
+      if systemctl restart "$UNIT" >/dev/null 2>&1 && home_ready; then say "the previous version runs again"; else back=0; NOT_BACK="$NOT_BACK start"; echo "install.sh: the previous version did not start again; see: journalctl -u $UNIT" >&2; fi
+    fi
+    if [ "$back" -eq 1 ]; then ROLLED_BACK=1; RESTORED=all; else RESTORED=partial; fi
   elif [ "$EXISTING" -eq 0 ]; then
     echo "install.sh: removing the half-made installation" >&2
     systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
@@ -677,11 +973,103 @@ rollback() {
     if id "$NAME" >/dev/null 2>&1; then find /tmp /var/tmp -maxdepth 1 -mindepth 1 -user "$NAME" -exec rm -rf {} + 2>/dev/null || true; userdel "$NAME" >/dev/null 2>&1 || true; fi
   fi
 }
+# (#277 round 10) Attempts' folders whose run has ended (its process gone; one with no word of its process yet, only
+# once it is ten minutes old): never another run's still going. (round 12, rule 4) Never one cut off before its end (its
+# state there, not ENDED): that is put back first (recover_attempts), not cleared.
+attempts_clear() {
+  local one pid
+  for one in "$PREFIX"/.attempt.*; do
+    [ -d "$one" ] || continue
+    if [ -f "$one/state" ] && ! grep -qx "ENDED=1" "$one/state"; then continue; fi
+    pid="$(cat "$one/pid" 2>/dev/null || true)"
+    if [[ "$pid" =~ ^[0-9]+$ ]]; then ! kill -0 "$pid" 2>/dev/null || continue
+    elif [ -n "$(find "$one" -maxdepth 0 -mmin -10 2>/dev/null)" ]; then continue; fi
+    rm -rf "$one"
+  done
+}
+# (#277 round 11, Codex 3; round 12, rule 4) Every attempt of this home cut off before its end (its state not ENDED, its
+# process gone), the newest first: what it changed put back as a failed run's rollback does (the version before started
+# again, a home that runs stopped only under the hold: rollback), its result written as that attempt's, its hold taken
+# away. Run by whatever has the one lock first: the upgrade's unit as it ends (--recover), and every installation, hers
+# too, as its first step. Each in a shell of its own (that attempt's state, not the installation's that runs it). Never a
+# run still going, nor one that ended; nothing of a fresh installation (that is hers to run again).
+recover_attempts() {
+  local one pid id
+  while IFS= read -r one; do
+    [ -f "$one/state" ] && ! grep -qx "ENDED=1" "$one/state" || continue
+    id="$(sed -n 's/^ATTEMPT_ID=\([0-9]\{1,16\}\)$/\1/p' "$one/state" | head -n 1)"
+    [ -n "$id" ] || continue
+    pid="$(cat "$one/pid" 2>/dev/null || true)"
+    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then continue; fi
+    ( set +e; recover_attempt "$one" "$id" ) || true
+  done < <(ls -1dt "$PREFIX"/.attempt.* 2>/dev/null || true)
+}
+recover_attempt() {
+  local one="$1" key value
+  NEB_UPGRADE_ATTEMPT="$2"
+  EXISTING=0; WAS_ACTIVE=0; SAME=0; SWAPPED=0; STOP_ASKED=0; STOPPED=0; UNIT_PUT=0; STARTING=0
+  while IFS='=' read -r key value; do
+    [[ "$value" =~ ^[0-9]{1,16}$ ]] || continue
+    case "$key" in EXISTING|WAS_ACTIVE|SAME|SWAPPED|STOP_ASKED|STOPPED|UNIT_PUT|STARTING) printf -v "$key" '%s' "$value" ;; esac
+  done < "$one/state"
+  [ "$EXISTING" -eq 1 ] || return 0
+  ATTEMPT="$one"; ROLLING=0; ROLLED_BACK=0; RESTORED=untouched; NOT_BACK=""; STEP=interrupted; PROBLEM=interrupted; ENDED=0
+  echo "install.sh: an upgrade of $NAME was cut off before its end; putting back what it changed" >&2
+  rollback
+  upgrade_result false
+  release_hold
+  ENDED=1; mark
+  rm -f "$DATA/data/nebulium/upgrade-progress.json" 2>/dev/null
+  [ -e "$one/app.prev" ] || [ -e "$one/node.prev" ] || rm -rf "$one"
+}
+# The new program into its place, part by part (#277 round 8): each part's old one moved into this attempt's folder
+# first, which is what rollback goes by.
+swap_in() {
+  local part
+  for part in app node; do
+    [ ! -e "$PREFIX/$part" ] || mv "$PREFIX/$part" "$ATTEMPT/$part.prev"
+    mv "$ATTEMPT/$part.new" "$PREFIX/$part"
+  done
+  cp "$SRC/VERSION" "$PREFIX/VERSION"
+}
+# Ready means: this unit is running, and the program answering on the port is one of this unit's own processes (a minute
+# at most).
+home_ready() {
+  local _
+  for _ in $(seq 1 60); do
+    systemctl is-active --quiet "$UNIT" || return 1
+    if port_free_or_ours "$PORT" && [ -n "$(ss -Hltn "sport = :$PORT" 2>/dev/null)" ] \
+       && "$PREFIX/node/bin/node" -e "fetch('http://127.0.0.1:$PORT/api/health').then(async r=>process.exit(r.ok&&(await r.json()).app==='openmausbot'?0:1),()=>process.exit(1))" 2>/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+# Whether port $1 is free, or held by this very home's own processes (its unit's group).
+unit_pids() { systemctl show -p ControlGroup --value "$UNIT" 2>/dev/null | { read -r group; [ -n "$group" ] && cat "$CGROUP_ROOT$group/cgroup.procs" 2>/dev/null || true; }; }
+port_free_or_ours() {
+  local listeners pid mine
+  listeners="$(ss -Hltnp "sport = :$1" 2>/dev/null || true)"
+  [ -n "$listeners" ] || return 0
+  mine="$(unit_pids)"
+  for pid in $(grep -o 'pid=[0-9]*' <<<"$listeners" | cut -d= -f2 | sort -u); do
+    grep -qx "$pid" <<<"$mine" || return 1
+  done
+  return 0
+}
 # How an upgrade of a home already here ended, for the home to tell the phone that asked for it
 # (nebulium/phone/upgrade-outcome.ts): the version that runs now, and whether the previous one was put back.
 upgrade_result() {
   [ "${EXISTING:-0}" -eq 1 ] && [ -d "$DATA/data/nebulium" ] || return 0
   local ok=$1 file="$DATA/data/nebulium/upgrade-result.json" running=false back=false version
+  # "postponed" (#277 round 9): the nightly one put off with nothing changed (busy), tried again shortly. The attempt
+  # the runtime named (NEB_UPGRADE_ATTEMPT, a number) is written back, for the runtime to match the result to it.
+  if [ "$ok" = postponed ]; then ok=false; STEP=waiting; PROBLEM=busy; ROLLED_BACK=1; fi
+  local attempt="" restored="" part parts="" tmp
+  if [[ "${NEB_UPGRADE_ATTEMPT:-}" =~ ^[0-9]{1,16}$ ]]; then attempt=",\"attempt\":$NEB_UPGRADE_ATTEMPT"; fi
+  # (#277 round 10) Its own file to write first (a nightly one put off beside another installation writes too).
+  tmp="$file.${NEB_UPGRADE_ATTEMPT:-0}.$$.tmp"
   version="$(sed -n 1p "$PREFIX/VERSION" 2>/dev/null || true)"
   [ "$(systemctl is-active "$UNIT" 2>/dev/null || true)" = active ] && running=true
   [ "$ROLLED_BACK" -eq 1 ] && back=true
@@ -689,9 +1077,15 @@ upgrade_result() {
   # the last step's defaults then, which a reader would take for what went wrong).
   local failed=""
   [ "$ok" = true ] || failed="$(printf ',"step":"%s","problem":"%s"' "$STEP" "$PROBLEM")"
-  printf '{"at":%s000,"ok":%s,"version":"%s"%s,"rolledBack":%s,"running":%s}\n' \
-    "$(date +%s)" "$ok" "$version" "$failed" "$back" "$running" > "$file.tmp" 2>/dev/null \
-    && chown "$NAME:$NAME" "$file.tmp" 2>/dev/null && chmod 600 "$file.tmp" && mv -f "$file.tmp" "$file" || rm -f "$file.tmp"
+  # (#277 round 10) What a failure left, as seen here: nothing changed, all put back, or some of it not (and what).
+  if [ "$ok" != true ]; then
+    restored=",\"restored\":\"${RESTORED:-untouched}\""
+    for part in ${NOT_BACK:-}; do parts="$parts${parts:+,}\"$part\""; done
+    [ "${RESTORED:-untouched}" != partial ] || restored="$restored,\"notRestored\":[$parts]"
+  fi
+  printf '{"at":%s000%s,"ok":%s,"version":"%s"%s,"rolledBack":%s,"running":%s%s}\n' \
+    "$(date +%s)" "$attempt" "$ok" "$version" "$failed" "$back" "$running" "$restored" > "$tmp" 2>/dev/null \
+    && chown "$NAME:$NAME" "$tmp" 2>/dev/null && chmod 600 "$tmp" && mv -f "$tmp" "$file" || rm -f "$tmp"
 }
 # The home's log for its current run (since systemd last started it), where it says whether the sandbox came up; the
 # last five minutes when systemd does not tell the run's id.
@@ -717,15 +1111,63 @@ check_sandbox() {
   if [ "$box" -eq 1 ]; then say "sandbox: on"
   elif [ "$box" -eq 2 ] || [ "${RESTARTED:-1}" -eq 1 ]; then echo "install.sh: WARNING: the sandbox did not come up; bots would run as the home's own user. See: journalctl -u $UNIT" >&2; fi
 }
-# What is said at the end for a home linked to the account and run again without an install code: upgraded, or the
-# very version already here left running (SAME=1); either way the phone is paired already. $1: how it is reached
-# (direct or relay), $2: its address.
+# Whether version $1 (X.Y.Z, the first line of a VERSION file) is older than $2; false when either is missing.
+version_older() {
+  [ -n "$1" ] && [ -n "$2" ] && [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]
+}
+# What is said at the end for a home linked to the account and run again without an install code: upgraded, put back
+# to an older version than was here (WAS_VERSION, NEW_VERSION), or the very version already here left running (SAME=1);
+# either way the phone is paired already. $1: how it is reached (direct or relay), $2: its address.
 linked_again() {
   if [ "${SAME:-0}" -eq 1 ]; then
     if [ "$1" = direct ]; then echo "    这个版本已经装好并在运行，仍挂在你的账号下，网址 $2。App 会自己连上，不用重新配对。"; echo "    This version is already installed and running; still linked to your account at $2. The app reconnects by itself; no need to pair again."
     else echo "    这个版本已经装好并在运行，仍挂在你的账号下，经中继连接。App 会自己连上，不用重新配对。"; echo "    This version is already installed and running; still linked to your account, reached through the relay. The app reconnects by itself; no need to pair again."; fi
+  elif version_older "${NEW_VERSION:-}" "${WAS_VERSION:-}"; then
+    if [ "$1" = direct ]; then echo "    已换回 $NEW_VERSION（原来是 $WAS_VERSION），仍挂在你的账号下，网址 $2。App 会自己连上，不用重新配对。"; echo "    Went back to $NEW_VERSION (it was $WAS_VERSION); still linked to your account at $2. The app reconnects by itself; no need to pair again."
+    else echo "    已换回 $NEW_VERSION（原来是 $WAS_VERSION），仍挂在你的账号下，经中继连接。App 会自己连上，不用重新配对。"; echo "    Went back to $NEW_VERSION (it was $WAS_VERSION); still linked to your account, reached through the relay. The app reconnects by itself; no need to pair again."; fi
   elif [ "$1" = direct ]; then echo "    已升级，仍挂在你的账号下，网址 $2。App 会自己连上，不用重新配对。"; echo "    Upgraded; still linked to your account at $2. The app reconnects by itself; no need to pair again."
   else echo "    已升级，仍挂在你的账号下，经中继连接。App 会自己连上，不用重新配对。"; echo "    Upgraded; still linked to your account, reached through the relay. The app reconnects by itself; no need to pair again."; fi
+}
+# (#277 round 9) The home seen stopped: its unit not running, and none of its processes left (a minute at most). A stop
+# asked for is not taken for one seen: nothing is moved or put back under a home still running. (round 10) Seen, not
+# guessed: its state read as inactive or failed, and its processes read as none (no group, a group gone, or one read
+# empty); a state or a group that cannot be read is not stopped.
+CGROUP_ROOT=/sys/fs/cgroup
+home_stopped() {
+  local _ state group procs
+  for _ in $(seq 1 "${STOP_WAIT:-60}"); do
+    state="$(systemctl show -p ActiveState --value "$UNIT" 2>/dev/null)" || state=""
+    if [ "$state" = inactive ] || [ "$state" = failed ]; then
+      if group="$(systemctl show -p ControlGroup --value "$UNIT" 2>/dev/null)"; then
+        if [ -z "$group" ] || [ ! -e "$CGROUP_ROOT$group" ]; then return 0; fi
+        if procs="$(cat "$CGROUP_ROOT$group/cgroup.procs" 2>/dev/null)" && [ -z "$procs" ]; then return 0; fi
+      fi
+    fi
+    sleep 1
+  done
+  return 1
+}
+# (#277 round 9, 6) The unit, written into this attempt's folder (unit.new), is put where systemd reads it only when it is
+# to be used: the very version run again with its unit changed is restarted on it only with the hold in place (hold_ok),
+# else put off with the unit as it was. UNIT_CHANGED: the home is to be started again on it. (round 10) UNIT_PUT: put
+# there for the very version run again, so that a restart on it that fails, or is put off, puts the one before back.
+unit_put() {
+  UNIT_CHANGED=1
+  [ ! -f "$ATTEMPT/unit.prev" ] || ! cmp -s "$ATTEMPT/unit.new" "$ATTEMPT/unit.prev" || UNIT_CHANGED=0
+  [ "$SAME" -eq 0 ] || [ "$UNIT_CHANGED" -eq 0 ] || hold_get stop "$HOLD_MARGIN_S" || postpone_upgrade "$BUSY_SAID"
+  [ "$SAME" -eq 0 ] || [ "$UNIT_CHANGED" -eq 0 ] || { UNIT_PUT=1; marked || { UNIT_PUT=0; die "this upgrade's state could not be written (the disk may be full): its unit is not put in place"; }; }
+  cp "$ATTEMPT/unit.new" "$UNIT_FILE" && chmod 644 "$UNIT_FILE"
+}
+# The nightly upgrade put off (busy): this attempt's own folder goes, nothing of the home changed (a unit put in place
+# for it goes back).
+postpone_upgrade() {
+  if [ "$UNIT_PUT" -eq 1 ] && [ -f "$ATTEMPT/unit.prev" ]; then cp -f "$ATTEMPT/unit.prev" "$UNIT_FILE" && systemctl daemon-reload; UNIT_PUT=0; fi
+  [ -z "${ATTEMPT:-}" ] || rm -rf "$ATTEMPT"
+  ATTEMPT=""
+  SWAPPED=0
+  POSTPONED=1
+  say "$1"
+  exit 0
 }
 # How far an upgrade of a home already here has got, for the phone's progress bar while it runs
 # (nebulium/phone/upgrade-outcome.ts installerProgress): { stage, progress?, at } in a small file the home reads, taken
@@ -801,12 +1243,35 @@ snapshot_data() {
 }
 finish() {
   code=$?
+  # (#277 round 9) Nothing in here ends it early: every step of the rollback, the result and the cleanup are done.
+  set +e
   [ "$code" -eq 0 ] || { report "$STEP" "$PROBLEM"; rollback; }
-  if [ "$UNINSTALL" -ne 1 ]; then if [ "$code" -eq 0 ]; then upgrade_result true; else upgrade_result false; fi; fi
+  if [ "$UNINSTALL" -ne 1 ]; then if [ "$POSTPONED" -eq 1 ]; then upgrade_result postponed; elif [ "$code" -eq 0 ]; then upgrade_result true; else upgrade_result false; fi; fi
   [ -z "${DATA:-}" ] || rm -f "$DATA/data/nebulium/upgrade-progress.json" 2>/dev/null || true
   [ -z "$WORK" ] || rm -rf "$WORK"
+  # (#277 round 8) This attempt's own folder, unless it keeps a part that could not be put back; (round 11) ended either
+  # way (--recover leaves it).
+  ENDED=1; mark
+  [ -z "${ATTEMPT:-}" ] || [ -e "$ATTEMPT/app.prev" ] || [ -e "$ATTEMPT/node.prev" ] || rm -rf "$ATTEMPT"
+  # (#277 round 10) Ended, the rollback done (the previous version seen answering, home_ready): calls taken again.
+  release_hold
   exit "$code"
 }
+# (#277 round 11, Codex 3) Run by the upgrade's unit as it ends (ExecStopPost): its attempt, cut off before its end, put
+# back and the home started (recover_attempts; round 12, rule 4: any attempt of the home cut off), under the one lock
+# (waited for: the run it recovers is over).
+if [ "$RECOVER" -eq 1 ]; then
+  [ "$EXISTING" -eq 1 ] || exit 0
+  if command -v flock >/dev/null 2>&1; then exec 9>>"$INSTALL_LOCK"; flock -w 900 9 || exit 0; fi
+  recover_attempts
+  exit 0
+fi
+# (#277 round 9) The nightly one put off before anything of the home is touched: another installation of it runs (or no
+# flock here, install_locked). (round 11, Codex 2) The runtime's hold is asked for at the stop, not here (hold_get).
+if [ "$LOCK_BUSY" -eq 1 ]; then POSTPONED=1; upgrade_result postponed; release_hold; say "$BUSY_SAID"; exit 0; fi
+# (#277 round 12, rule 4) Recovery first: an attempt of this home cut off before its end (killed, its unit's --recover
+# not run or not done) is put back before this installation does anything of its own.
+[ "$EXISTING" -eq 0 ] || recover_attempts
 trap finish EXIT
 
 if [ "$REACH" = account ]; then
@@ -892,18 +1357,7 @@ BUNDLE_TARGET="$(sed -n 3p "$SRC/VERSION" 2>/dev/null || true)"
 [ "$BUNDLE_TARGET" = "linux-$ARCH" ] || die "this bundle is for ${BUNDLE_TARGET:-another platform}; this server needs linux-$ARCH"
 "$SRC/node/bin/node" -e 'process.exit(0)' || die "the bundled Node does not run on this server (too old a system?)"
 
-# --- ports: free, or held by this very home ---
-unit_pids() { systemctl show -p ControlGroup --value "$UNIT" 2>/dev/null | { read -r group; [ -n "$group" ] && cat "/sys/fs/cgroup$group/cgroup.procs" 2>/dev/null || true; }; }
-port_free_or_ours() {
-  local listeners pid mine
-  listeners="$(ss -Hltnp "sport = :$1" 2>/dev/null || true)"
-  [ -n "$listeners" ] || return 0
-  mine="$(unit_pids)"
-  for pid in $(grep -o 'pid=[0-9]*' <<<"$listeners" | cut -d= -f2 | sort -u); do
-    grep -qx "$pid" <<<"$mine" || return 1
-  done
-  return 0
-}
+# --- ports: free, or held by this very home (port_free_or_ours, above) ---
 for p in "$PORT" "$WEBHOOK_PORT"; do
   port_free_or_ours "$p" || die "port $p is already in use on this server; choose another with --port"
 done
@@ -943,8 +1397,7 @@ if [ "$EXISTING" -eq 0 ]; then
   say "creating the system user $NAME"
   useradd --system --user-group --home-dir "$DATA/home" --no-create-home --shell /usr/sbin/nologin "$NAME"
   install -d -o root -g "$NAME" -m 750 "$ENV_DIR"
-  printf '%s\n' "$MANIFEST_MARK" > "$MANIFEST"
-  chmod 640 "$MANIFEST"; chown root:"$NAME" "$MANIFEST"
+  printf '%s\n' "$MANIFEST_MARK" | manifest_write
 fi
 install -d -o root -g root -m 755 "$PREFIX"
 install -d -o "$NAME" -g "$NAME" -m 700 "$DATA" "$DATA/data" "$DATA/home"
@@ -1072,11 +1525,15 @@ Environment=NEB_HOST_PREP_RESULT=$HOST_PREP_RESULT"
 fi
 
 # --- stage the new program beside the old one before anything stops ---
-rm -rf "$PREFIX/app.new" "$PREFIX/node.new"
-cp -R "$SRC/app" "$PREFIX/app.new"
-cp -R "$SRC/node" "$PREFIX/node.new"
-chown -R root:root "$PREFIX/app.new" "$PREFIX/node.new"
-chmod -R go-w "$PREFIX/app.new" "$PREFIX/node.new"
+# (#277 round 8) In this attempt's own folder, with what a failed start puts back: nothing another installation staged
+# is taken away, nor anything of this one by another.
+ATTEMPT="$(mktemp -d "$PREFIX/.attempt.XXXXXX")"
+echo "$$" > "$ATTEMPT/pid"
+mark
+cp -R "$SRC/app" "$ATTEMPT/app.new"
+cp -R "$SRC/node" "$ATTEMPT/node.new"
+chown -R root:root "$ATTEMPT/app.new" "$ATTEMPT/node.new"
+chmod -R go-w "$ATTEMPT/app.new" "$ATTEMPT/node.new"
 # Nebulium Mind installed apart from the runtime (nebulium/mind-bridge/installed.ts): the home itself puts a newer Mind
 # here, one folder per version, and loads it at its next start; kept across upgrades of the runtime.
 install -d -o "$NAME" -g "$NAME" -m 755 "$PREFIX/mind"
@@ -1098,38 +1555,43 @@ case "$REACH" in
 esac
 
 # --- swap: from here on a failure puts back what was there ---
-if systemctl is-active --quiet "$UNIT"; then WAS_ACTIVE=1; fi
+# (#277 round 11, Codex 3) Starting (activating) counts as running: a rollback starts the version before again.
+if systemctl is-active --quiet "$UNIT" || [ "$(systemctl show -p ActiveState --value "$UNIT" 2>/dev/null || true)" = activating ]; then WAS_ACTIVE=1; fi
 # The very version that runs here (the same command run a second time, as a person does when pairing seems slow): the
 # running home is left alone, so a phone pairing with it is not cut off. What is missing is still put in place, the
 # unit is written again, and the home is started again only if its unit changed. A claim given again reaches the
 # running home through its claim file (nebulium/reach: it looks every few seconds and hands the app a new pairing).
 SAME=0
+WAS_VERSION=""; [ ! -f "$PREFIX/VERSION" ] || WAS_VERSION="$(sed -n 1p "$PREFIX/VERSION")"
+NEW_VERSION="$(sed -n 1p "$SRC/VERSION")"
 if [ "$EXISTING" -eq 1 ] && [ "$WAS_ACTIVE" -eq 1 ] && [ -d "$PREFIX/app" ] && [ -d "$PREFIX/node" ] && cmp -s "$SRC/VERSION" "$PREFIX/VERSION"; then
   SAME=1
-  rm -rf "$PREFIX/app.new" "$PREFIX/node.new"
+  rm -rf "$ATTEMPT/app.new" "$ATTEMPT/node.new"
 fi
+# What a failed start puts back.
 if [ "$EXISTING" -eq 1 ]; then
-  rm -rf "$PREFIX/app.prev" "$PREFIX/node.prev" "$PREFIX/VERSION.prev" "$PREFIX/unit.prev" "$PREFIX/manifest.prev"
-  [ ! -f "$UNIT_FILE" ] || cp "$UNIT_FILE" "$PREFIX/unit.prev"
-  cp "$MANIFEST" "$PREFIX/manifest.prev"
-  [ ! -f "$PREFIX/VERSION" ] || cp "$PREFIX/VERSION" "$PREFIX/VERSION.prev"
+  [ ! -f "$UNIT_FILE" ] || cp "$UNIT_FILE" "$ATTEMPT/unit.prev"
+  cp "$MANIFEST" "$ATTEMPT/manifest.prev"
+  [ ! -f "$PREFIX/VERSION" ] || cp "$PREFIX/VERSION" "$ATTEMPT/VERSION.prev"
 fi
+mark
+# (#277 round 9, 10) The nightly one stops the home only with the runtime's hold in place; (round 11) asked for here, at
+# the stop, after the download and the staging (hold_get); not given in time: put off (busy), nothing of the home changed.
+[ "$SAME" -eq 1 ] || hold_get stop "$HOLD_MARGIN_S" || postpone_upgrade "$BUSY_SAID"
 if [ "$SAME" -eq 1 ]; then
   say "Nebulium $(sed -n 1p "$PREFIX/VERSION") is already installed and running here: it is left running"
 else
   SWAPPED=1
-  if [ "$WAS_ACTIVE" -eq 1 ]; then progress stopping; say "stopping the running home to upgrade it"; systemctl stop "$UNIT"; fi
+  # (2026-12-11) When this upgrade began, for putting Mind's data back if it is rolled back (mind_data_back).
+  touch "$ATTEMPT/began"
+  # (#277 round 9) Asked to stop, then seen stopped before anything is copied or moved (home_stopped); (round 10) also a
+  # home not seen running (starting again by itself, say). The new version's start gets its time under the hold.
+  if [ "$EXISTING" -eq 1 ]; then progress stopping; [ "$WAS_ACTIVE" -eq 0 ] || say "stopping the running home to upgrade it"; STOP_ASKED=1; marked || { STOP_ASKED=0; die "this upgrade's state could not be written (the disk may be full): the home is not stopped"; }; systemctl stop "$UNIT"; home_stopped || die "the running home did not stop"; STOPPED=1; mark; fi
   progress backingUp
   snapshot_data
   progress installing
-  for part in app node; do
-    [ ! -e "$PREFIX/$part" ] || mv "$PREFIX/$part" "$PREFIX/$part.prev"
-    mv "$PREFIX/$part.new" "$PREFIX/$part"
-  done
-  cp "$SRC/VERSION" "$PREFIX/VERSION"
+  swap_in
 fi
-[ "$SRC/install.sh" -ef "$PREFIX/install.sh" ] || cp "$SRC/install.sh" "$PREFIX/install.sh"
-chmod 755 "$PREFIX/install.sh"
 if [ "$BROWSER" -eq 1 ] || [ "$DESKTOP" -eq 1 ]; then
   cat > "/etc/systemd/system/$HOST_PREP_UNIT.path" <<PATHUNIT
 [Unit]
@@ -1223,7 +1685,7 @@ if [ "$REACH" = account ]; then
 Environment=NEB_ACCOUNT_URL=$ACCOUNT_URL"
 fi
 
-cat > "$MANIFEST" <<MANIFESTFILE
+manifest_write <<MANIFESTFILE
 $MANIFEST_MARK
 PORT=$PORT
 REACH=$REACH
@@ -1233,10 +1695,9 @@ RELAY_ONLY=$RELAY_ONLY
 BROWSER=$BROWSER
 DESKTOP=$DESKTOP
 MANIFESTFILE
-chmod 640 "$MANIFEST"; chown root:"$NAME" "$MANIFEST"
 
 say "writing $UNIT_FILE"
-cat > "$UNIT_FILE" <<UNITFILE
+cat > "$ATTEMPT/unit.new" <<UNITFILE
 [Unit]
 Description=Nebulium home ($NAME, port $PORT)
 After=network-online.target
@@ -1273,7 +1734,7 @@ $CAPS
 [Install]
 WantedBy=multi-user.target
 UNITFILE
-chmod 644 "$UNIT_FILE"
+unit_put
 if [ -n "$CLAIM" ]; then
   # The code and the key, for the home to claim with as it starts; it takes the file away once used.
   install -d -o "$NAME" -g "$NAME" -m 700 "$DATA/data/nebulium"
@@ -1295,25 +1756,24 @@ if [ "$SANDBOX" -eq 1 ]; then
   systemctl enable --quiet "$HOST_ADMIN_UNIT.service" && systemctl restart "$HOST_ADMIN_UNIT.service" \
     || echo "install.sh: WARNING: the administrator helper did not start; Agents cannot run commands as administrator. See: journalctl -u $HOST_ADMIN_UNIT" >&2
 fi
+# (#277 round 10) The very version run again restarts the running home: once more only with the hold in place. (round
+# 11, Codex 2) The start and its checks under the hold, renewed from now (hold_renew): not written, not started (the very
+# version run again: put off; else the home is down, and the version before goes back). STARTING: what --recover and the
+# rollback go by (a home this run started may have taken a call).
 RESTARTED=0
-if [ "$SAME" -eq 1 ] && [ -f "$PREFIX/unit.prev" ] && cmp -s "$UNIT_FILE" "$PREFIX/unit.prev"; then
+if [ "$SAME" -eq 1 ] && [ "$UNIT_CHANGED" -eq 0 ]; then
   : # left running (above): nothing of it changed
 else
+  if [ "$SAME" -eq 1 ]; then hold_get stop "$HOLD_MARGIN_S" || postpone_upgrade "$BUSY_SAID"; STOP_ASKED=1; fi
+  hold_renew || { [ "$SAME" -eq 0 ] || postpone_upgrade "$BUSY_SAID"; die "the runtime's hold on new calls could not be renewed"; }
+  STARTING=1; marked || die "this upgrade's state could not be written (the disk may be full): the new version is not started"
   systemctl restart "$UNIT"
   RESTARTED=1
 fi
 
-# Ready means: this unit is running, and the program answering on the port is one of this unit's own processes.
 say "waiting for the home to answer"
 READY=0
-for _ in $(seq 1 60); do
-  systemctl is-active --quiet "$UNIT" || break
-  if port_free_or_ours "$PORT" && [ -n "$(ss -Hltn "sport = :$PORT" 2>/dev/null)" ] \
-     && "$PREFIX/node/bin/node" -e "fetch('http://127.0.0.1:$PORT/api/health').then(async r=>process.exit(r.ok&&(await r.json()).app==='openmausbot'?0:1),()=>process.exit(1))" 2>/dev/null; then
-    READY=1; break
-  fi
-  sleep 1
-done
+! home_ready || READY=1
 if [ "$READY" -ne 1 ]; then
   echo "install.sh: the home did not start. Its last lines:" >&2
   journalctl -u "$UNIT" -n 30 --no-pager >&2 || true
@@ -1343,9 +1803,18 @@ cat > "$PREFIX/pair" <<PAIRCMD
 exec $PREFIX/cli pair "\$@"
 PAIRCMD
 chmod 755 "$PREFIX/cli" "$PREFIX/pair"
+put_installer "$SRC/install.sh" "$PREFIX/install.sh"
 # The new version runs: the installation stands, and the copy kept for a failed start is no longer needed.
 SWAPPED=0
-rm -rf "$PREFIX/app.prev" "$PREFIX/node.prev" "$PREFIX/VERSION.prev" "$PREFIX/unit.prev" "$PREFIX/manifest.prev"
+UNIT_PUT=0
+ENDED=1; mark
+rm -rf "$ATTEMPT"
+ATTEMPT=""
+# (#277 round 10) Committed: calls taken again (the new version reads the file gone).
+release_hold
+# What an older installer left by these names, and an attempt whose run has ended without its folder going (killed).
+rm -rf "$PREFIX/app.new" "$PREFIX/node.new" "$PREFIX/app.prev" "$PREFIX/node.prev" "$PREFIX/VERSION.prev" "$PREFIX/unit.prev" "$PREFIX/manifest.prev" "$PREFIX/upgrade-began.prev"
+attempts_clear
 # Likewise a Chrome of an earlier pin, and what an interrupted download left; kept until now for a version put back.
 if [ "$BROWSER" -eq 1 ] && [ -x "$CHROME_BIN" ]; then
   for old in "$BROWSER_DIR"/chrome-* "$BROWSER_DIR"/.work.*; do [ ! -e "$old" ] || [ "$old" = "$CHROME_HOME" ] || rm -rf "$old"; done
