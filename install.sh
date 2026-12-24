@@ -215,8 +215,8 @@ release_hold() {
 # started, the run goes no further when it was not (--recover would not know to put that back).
 marked() {
   [ -n "${ATTEMPT:-}" ] && [ -d "$ATTEMPT" ] || return 0
-  { printf 'ATTEMPT_ID=%s\nNIGHTLY=%s\nEXISTING=%s\nWAS_ACTIVE=%s\nSAME=%s\nSWAPPED=%s\nSTOP_ASKED=%s\nSTOPPED=%s\nUNIT_PUT=%s\nSTARTING=%s\nENDED=%s\n' \
-    "${NEB_UPGRADE_ATTEMPT:-0}" "$NIGHTLY" "${EXISTING:-0}" "${WAS_ACTIVE:-0}" "${SAME:-0}" "${SWAPPED:-0}" "${STOP_ASKED:-0}" "${STOPPED:-0}" "${UNIT_PUT:-0}" "${STARTING:-0}" "${ENDED:-0}" \
+  { printf 'ATTEMPT_ID=%s\nNIGHTLY=%s\nEXISTING=%s\nWAS_ACTIVE=%s\nSAME=%s\nSWAPPED=%s\nSTOP_ASKED=%s\nSTOPPED=%s\nUNIT_PUT=%s\nSTARTING=%s\nKEPT=%s\nENDED=%s\n' \
+    "${NEB_UPGRADE_ATTEMPT:-0}" "$NIGHTLY" "${EXISTING:-0}" "${WAS_ACTIVE:-0}" "${SAME:-0}" "${SWAPPED:-0}" "${STOP_ASKED:-0}" "${STOPPED:-0}" "${UNIT_PUT:-0}" "${STARTING:-0}" "${KEPT:-0}" "${ENDED:-0}" \
     > "$ATTEMPT/state.tmp" && mv -f "$ATTEMPT/state.tmp" "$ATTEMPT/state"; } 2>/dev/null
 }
 mark() { marked || true; }
@@ -249,6 +249,238 @@ apt_install() {
 }
 # A failing step and what the app is to say about it.
 step() { STEP="$1"; PROBLEM="${2:-internal}"; }
+
+# >>> download (install-download.test.ts runs this block; here, above the root helper's entry, for --host-prep too)
+# (#358) A download into $2 (the rest: curl's own arguments), its progress said each second when the address tells its
+# size. One connection from mainland China gets a fraction of what the line gives, so a big file whose server gives
+# parts of it (Accept-Ranges, its size known) comes in DOWNLOAD_PARTS parts at once; anything wrong with that, and it
+# comes over one connection as before, curl's own exit status kept. What it hashes to is for the caller to check, whole.
+DOWNLOAD_PARTS=6
+DOWNLOAD_PARTS_FROM=$((6 * 1024 * 1024))
+DOWNLOAD_DIR=""
+DOWNLOAD_OUT=""
+DOWNLOAD_GUARD=""
+# Whether the last download came in parts; 1 in DOWNLOAD_ONE: over one connection, whatever the server gives.
+DOWNLOAD_CAME_IN_PARTS=0
+DOWNLOAD_ONE=0
+# (#362) A pinned file's source (fetch_pinned) slower than this many bytes a second, for this many seconds, is given up.
+DOWNLOAD_SLOW=51200
+DOWNLOAD_SLOW_S=60
+# The phone's upgrade stage, for the bundle only: Chrome and podman come after it, and would set the stage back.
+download_says() { [ "${DOWNLOAD_PINNED:-0}" -eq 1 ] || progress "$@"; }
+# (#362) A file of a known size and hash into $1, from the first of the addresses ($4 on) that has it: 0, or 1 with
+# nothing left there. The locals are what download_right and the rest read while it runs: the bundle's own SHA256 stays.
+fetch_pinned() { # out bytes sha256 url...
+  local out=$1 bytes=$2 SHA256=$3 DOWNLOAD_PINNED=1 url how
+  shift 3
+  how=(-fsSL --retry 2 --connect-timeout 20 --speed-limit "$DOWNLOAD_SLOW" --speed-time "$DOWNLOAD_SLOW_S")
+  for url in "$@"; do
+    rm -f "$out"
+    # Another size is another file: not worth asking for again over one connection (download_right).
+    if download_with_progress "$url" "$out" "${how[@]}" 2>/dev/null && [ "$(download_size "$out")" -eq "$bytes" ] \
+       && download_right "$url" "$out" "${how[@]}" 2>/dev/null; then return 0; fi
+  done
+  rm -f "$out"
+  return 1
+}
+download_with_progress() {
+  local url=$1 out=$2 about total ranges etag code=0
+  shift 2
+  DOWNLOAD_CAME_IN_PARTS=0
+  # After redirects (the last answer's): the size, whether it gives parts, and the ETag.
+  about="$(curl -fsIL --connect-timeout 10 --max-time 15 "$url" 2>/dev/null | tr -d '\r' | awk '
+    tolower($1) ~ /^http\// { n = ""; r = ""; e = "" } tolower($1) == "content-length:" { n = $2 } tolower($1) == "accept-ranges:" { r = tolower($2) }
+    tolower($1) == "etag:" { e = $0; sub(/^[^:]*:[ \t]*/, "", e) } END { print n; print r; print e }' || true)"
+  { read -r total || true; read -r ranges || true; read -r etag || true; } <<<"$about"
+  [[ "$total" =~ ^[1-9][0-9]{0,14}$ ]] || total=0
+  download_says downloading
+  DOWNLOAD_DIR="$out.parts"
+  DOWNLOAD_OUT="$out"
+  rm -rf "$DOWNLOAD_DIR"
+  mkdir "$DOWNLOAD_DIR" || return 1
+  # Stopped on the way (Ctrl-C, a kill): what it started and what it wrote go with it. Ctrl-C does not reach a program
+  # started with &, so it is stopped here.
+  trap 'download_cut; exit 129' HUP
+  trap 'download_cut; exit 130' INT
+  trap 'download_cut; exit 143' TERM
+  download_guard &
+  DOWNLOAD_GUARD=$!
+  if [ "$DOWNLOAD_ONE" -eq 0 ] && [ "$ranges" = bytes ] && [ "$total" -ge "$DOWNLOAD_PARTS_FROM" ] && download_room "$total"; then
+    if download_in_parts "$url" "$out" "$total" "$etag"; then
+      DOWNLOAD_CAME_IN_PARTS=1
+    else
+      download_curls_stop
+      rm -f "$DOWNLOAD_DIR"/part.* "$out"
+      download_one_said
+      download_whole "$url" "$out" "$total" "$@" || code=$?
+    fi
+  else
+    download_whole "$url" "$out" "$total" "$@" || code=$?
+  fi
+  download_stop
+  trap - HUP INT TERM
+  return "$code"
+}
+download_one_said() {
+  echo "    分段下载没有成功，改用单条连接重新下载，会慢一些。"
+  echo "    Downloading in parts did not work; downloading again over one connection, which is slower."
+}
+# Whether the file just downloaded ($2, from $1; the rest: curl's own arguments) hashes to SHA256. One that came in parts
+# and does not (parts of two versions from a cache, say) comes once more from the same address over one connection first.
+download_right() {
+  local url=$1 out=$2 code=0
+  shift 2
+  [[ "$SHA256" =~ ^[0-9a-fA-F]{64}$ ]] || return 1
+  download_says verifying
+  ! echo "$SHA256  $out" | sha256sum -c - >/dev/null 2>&1 || return 0
+  [ "$DOWNLOAD_CAME_IN_PARTS" -eq 1 ] || return 1
+  download_one_said
+  rm -f "$out"
+  DOWNLOAD_ONE=1
+  download_with_progress "$url" "$out" "$@" || code=$?
+  DOWNLOAD_ONE=0
+  [ "$code" -eq 0 ] || return "$code"
+  download_says verifying
+  echo "$SHA256  $out" | sha256sum -c - >/dev/null 2>&1
+}
+# A curl just started ($2) written down ($1) for whatever stops it (download_curls_stop); not written, stopped here (1).
+download_started() {
+  { echo "$2" > "$DOWNLOAD_DIR/$1"; } 2>/dev/null && return 0
+  kill "$2" 2>/dev/null || true
+  wait "$2" 2>/dev/null || true
+  return 1
+}
+# The file over one connection.
+download_whole() { # url out total, then curl's arguments
+  local url=$1 out=$2 total=$3 pid
+  shift 3
+  curl "$@" -o "$out" "$url" &
+  pid=$!
+  download_started pid.0 "$pid" || return 1
+  while [ "$total" -gt 0 ] && kill -0 "$pid" 2>/dev/null; do
+    download_says downloading "$(download_share "$(download_size "$out")" "$total")"
+    sleep 1
+  done
+  wait "$pid"
+}
+# The file in parts, each its own curl into its own file, put together at the end. A part broken off, or stalled for
+# half a minute, goes on from the byte it had; one that brings nothing five times running (some twenty seconds), or is
+# not the part asked for, ends it (1), and so does a pinned file's source too slow in all (its share, once some parts are
+# done: the last one alone is not to be held to the speed of six). What it writes is DOWNLOAD_DIR's.
+download_in_parts() { # url out total etag
+  local url=$1 out=$2 total=$3 etag=$4 dir="$DOWNLOAD_DIR" each i from want size sum left tenth said=0 mb=$((1024 * 1024)) look=0
+  local pid=() was=() tries=() nothing=() after=() when=() had=()
+  each=$(((total + DOWNLOAD_PARTS - 1) / DOWNLOAD_PARTS))
+  echo "    分 $DOWNLOAD_PARTS 段同时下载，共 $((total / mb)) MB"
+  echo "    Downloading in $DOWNLOAD_PARTS parts at once, $((total / mb)) MB in all"
+  for ((i = 0; i < DOWNLOAD_PARTS; i++)); do
+    : > "$dir/part.$i" || return 1
+    pid[i]=""; was[i]=0; tries[i]=0; nothing[i]=0; after[i]=0
+  done
+  while :; do
+    sum=0; left=0
+    for ((i = 0; i < DOWNLOAD_PARTS; i++)); do
+      from=$((i * each)); want=$each
+      [ $((from + want)) -le "$total" ] || want=$((total - from))
+      if [ -n "${pid[i]}" ] && ! kill -0 "${pid[i]}" 2>/dev/null; then
+        wait "${pid[i]}" 2>/dev/null || true
+        pid[i]=""
+        rm -f "$dir/pid.$i"
+        download_part_right "$dir/head.$i" "bytes $((from + was[i]))-$((from + want - 1))/$total" "$etag" || return 1
+        size="$(download_size "$dir/part.$i")"
+        if [ "$size" -gt "${was[i]}" ]; then nothing[i]=0; else nothing[i]=$((nothing[i] + 1)); after[i]=$((SECONDS + 2 * nothing[i])); fi
+        [ "${nothing[i]}" -lt 5 ] && [ "${tries[i]}" -lt 50 ] || return 1
+      fi
+      size="$(download_size "$dir/part.$i")"
+      [ "$size" -le "$want" ] || return 1
+      sum=$((sum + size))
+      if [ -n "${pid[i]}" ]; then left=$((left + 1)); continue; fi
+      [ "$size" -lt "$want" ] || continue
+      left=$((left + 1))
+      [ "$SECONDS" -ge "${after[i]}" ] || continue
+      was[i]=$size; tries[i]=$((tries[i] + 1))
+      : > "$dir/head.$i" || return 1
+      # No --retry of curl's own: it would write the part again after what it had. --max-filesize: a server that answers
+      # with the whole file is stopped before it is written.
+      curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 30 --suppress-connect-headers --max-filesize $((want - size)) \
+        -D "$dir/head.$i" -r "$((from + size))-$((from + want - 1))" "$url" >> "$dir/part.$i" 2>/dev/null &
+      pid[i]=$!
+      download_started "pid.$i" "${pid[i]}" || return 1
+    done
+    download_says downloading "$(download_share "$sum" "$total")"
+    tenth=$((sum * 10 / total))
+    if [ "$tenth" -gt "$said" ]; then said=$tenth; printf '    %3d%%  %d / %d MB\n' $((tenth * 10)) $((sum / mb)) $((total / mb)); fi
+    [ "$left" -gt 0 ] || break
+    if [ "${DOWNLOAD_PINNED:-0}" -eq 1 ]; then
+      # Each second against what there was DOWNLOAD_SLOW_S before it (the latest look at least that old).
+      when+=("$SECONDS"); had+=("$sum")
+      while [ $((SECONDS - ${when[look + 1]:-SECONDS})) -ge "$DOWNLOAD_SLOW_S" ]; do look=$((look + 1)); done
+      from=$((SECONDS - when[look]))
+      [ "$from" -lt "$DOWNLOAD_SLOW_S" ] || [ $((sum - had[look])) -ge $((DOWNLOAD_SLOW * left / DOWNLOAD_PARTS * from)) ] || return 1
+    fi
+    sleep 1
+  done
+  # Put together in the first part's own file, each taken away once added: one part more on the disk at the most.
+  for ((i = 1; i < DOWNLOAD_PARTS; i++)); do
+    cat "$dir/part.$i" >> "$dir/part.0" && rm -f "$dir/part.$i" || return 1
+  done
+  [ "$(download_size "$dir/part.0")" -eq "$total" ] || return 1
+  mv -f "$dir/part.0" "$out"
+}
+# Whether an answer (its headers in $1) was the part asked for ($2, a Content-Range) of the same file ($3, its ETag, when
+# known), or none at all that says otherwise (no answer, a server busy): the part can go on. 1: another file, or all of it.
+download_part_right() {
+  tr -d '\r' < "$1" | WANT="$2" ETAG="$3" awk '
+    function weak(tag) { sub(/^W\//, "", tag); return tag }
+    tolower($1) ~ /^http\// { code = $2; r = ""; e = "" }
+    tolower($1) == "content-range:" { r = $0; sub(/^[^:]*:[ \t]*/, "", r) } tolower($1) == "etag:" { e = $0; sub(/^[^:]*:[ \t]*/, "", e) }
+    END {
+      if (code == 206) exit !(r == ENVIRON["WANT"] && (e == "" || ENVIRON["ETAG"] == "" || weak(e) == weak(ENVIRON["ETAG"])))
+      exit !(code == "" || code ~ /^(1..|3..|408|425|429|5..)$/)
+    }'
+}
+# Room for the file and, as its parts are put together, for one of them more; what comes after (unpacking it) needs far
+# more than that part, so nothing else asks for more room than before.
+download_room() {
+  local free
+  free="$(df -Pk "$DOWNLOAD_DIR" 2>/dev/null | awk 'NR == 2 { print $4 }' || true)"
+  [[ "$free" =~ ^[0-9]+$ ]] && [ "$free" -gt $((($1 + $1 / DOWNLOAD_PARTS) / 1024 + 1)) ]
+}
+download_size() {
+  local size
+  size="$(wc -c 2>/dev/null < "$1" | tr -d " " || true)"
+  echo "${size:-0}"
+}
+download_share() { awk -v s="$1" -v t="$2" 'BEGIN { p = s / t; if (p > 1) p = 1; printf "%.3f", p }'; }
+download_curls_stop() {
+  local file pid
+  for file in "$DOWNLOAD_DIR"/pid.*; do
+    pid="$(cat "$file" 2>/dev/null || true)"
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    rm -f "$file"
+  done
+}
+# Stopped on the way: the file goes, and the folder made for a pinned one (the bundle's is finish's to clear).
+download_cut() { download_stop; rm -f "$DOWNLOAD_OUT"; [ "${DOWNLOAD_PINNED:-0}" -eq 0 ] || rmdir "$(dirname "$DOWNLOAD_OUT")" 2>/dev/null || true; }
+download_stop() {
+  [ -n "$DOWNLOAD_DIR" ] || return 0
+  if [ -n "$DOWNLOAD_GUARD" ]; then kill "$DOWNLOAD_GUARD" 2>/dev/null || true; wait "$DOWNLOAD_GUARD" 2>/dev/null || true; fi
+  download_curls_stop
+  rm -rf "$DOWNLOAD_DIR"
+  DOWNLOAD_DIR=""; DOWNLOAD_GUARD=""
+}
+# Beside a download: this installer killed outright (nothing of it left to clean up), its curls and its half-made files go.
+download_guard() {
+  exec </dev/null >/dev/null 2>&1 9>&-
+  set +e
+  while kill -0 "$$"; do sleep 1; done
+  download_curls_stop
+  rm -rf "$DOWNLOAD_DIR" "$DOWNLOAD_OUT"
+  rmdir "$(dirname "$DOWNLOAD_OUT")"
+}
+# <<< download
 
 # >>> browser-host (nebulium/hands/install-browser.test.ts runs this block alone, with a stand-in apt)
 # The system packages the Agents' browser needs (nebulium/hands/host-packages.ts BROWSER_HOST_PACKAGES, the test keeps
@@ -321,20 +553,14 @@ DESKTOP_MIRROR="${NEB_DESKTOP_MIRROR:-https://dl.nebulium.ai}"
 DESKTOP_PACKAGES=(uidmap dbus-user-session)
 DESKTOP_FAILED=""
 desktop_podman() { # prefix: the pinned podman in <prefix>/podman, and its containers.conf
-  local prefix="$1" asset bytes sha arch work url home="$1/podman"
+  local prefix="$1" asset bytes sha arch work home="$1/podman"
   case "$(uname -m)" in x86_64|amd64) arch=x64 ;; aarch64|arm64) arch=arm64 ;; *) return 1 ;; esac
   if [ "$arch" = x64 ]; then read -r asset bytes sha <<<"$DESKTOP_PODMAN_x64"; else read -r asset bytes sha <<<"$DESKTOP_PODMAN_arm64"; fi
   if [ "$(cat "$home/.sha256" 2>/dev/null)" != "$sha" ] || [ ! -x "$home/usr/local/bin/podman" ]; then
     work="$(mktemp -d "$prefix/.podman.XXXXXX")" || return 1
-    for url in "$DESKTOP_MIRROR/desktop/podman/$DESKTOP_PODMAN_VERSION/$asset" \
-               "https://github.com/mgoltzsche/podman-static/releases/download/v$DESKTOP_PODMAN_VERSION/$asset"; do
-      rm -f "$work/podman.tar.gz"
-      curl -fsSL --retry 2 --connect-timeout 20 --speed-limit 51200 --speed-time 60 -o "$work/podman.tar.gz" "$url" 2>/dev/null || continue
-      [ "$(wc -c < "$work/podman.tar.gz" | tr -d ' ')" = "$bytes" ] || continue
-      echo "$sha  $work/podman.tar.gz" | sha256sum -c - >/dev/null 2>&1 && break
-      rm -f "$work/podman.tar.gz"
-    done
-    [ -f "$work/podman.tar.gz" ] || { rm -rf "$work"; echo "install.sh: podman could not be downloaded from any source" >&2; return 1; }
+    say "downloading podman $DESKTOP_PODMAN_VERSION for the Agents' own desktop (about 35 MB)"
+    fetch_pinned "$work/podman.tar.gz" "$bytes" "$sha" "$DESKTOP_MIRROR/desktop/podman/$DESKTOP_PODMAN_VERSION/$asset" \
+      "https://github.com/mgoltzsche/podman-static/releases/download/v$DESKTOP_PODMAN_VERSION/$asset" || { rm -rf "$work"; echo "install.sh: podman could not be downloaded from any source" >&2; return 1; }
     if ! tar -xzf "$work/podman.tar.gz" -C "$work" --no-same-owner || [ ! -x "$work/${asset%.tar.gz}/usr/local/bin/podman" ]; then rm -rf "$work"; return 1; fi
     printf '%s\n' "$sha" > "$work/${asset%.tar.gz}/.sha256"
     chown -R root:root "$work/${asset%.tar.gz}" && chmod -R go-w "$work/${asset%.tar.gz}" && rm -rf "$home" && mv "$work/${asset%.tar.gz}" "$home" || { rm -rf "$work"; return 1; }
@@ -851,9 +1077,9 @@ esac
 # The previous installer stays in place until the new home is healthy. In an unattended upgrade Bash is reading
 # that very file: copying onto it would truncate the open file and Bash would continue reading at the old offset.
 # A temporary file in the same directory lets rename replace the path without changing either open inode.
+# (#358) So also when the two are one file (the same bundle, nothing downloaded): its owner and mode are put right.
 put_installer() {
   local incoming="$1" destination="$2" staged
-  [ ! "$incoming" -ef "$destination" ] || return 0
   staged="$(mktemp "${destination}.new.XXXXXX")" || return 1
   if ! install -o root -g root -m 755 "$incoming" "$staged" || ! mv -fT -- "$staged" "$destination"; then
     rm -f -- "$staged"
@@ -884,6 +1110,9 @@ WAS_ACTIVE=0
 # run's end reached (committed, or its failure dealt with): both kept in the attempt's state (mark) for --recover.
 STARTING=0
 ENDED=0
+# (#364) The very version put in place again (its files here were damaged) and seen answering: it stays, whatever comes
+# after. What was there before is no better, and may not start.
+KEPT=0
 
 # (2026-12-11, Mind 2.0) The version before put back: Nebulium Mind's databases too, as they were before the upgrade.
 # The new version's Mind may have opened them already and written them in a way the one put back cannot read (Mind 2.0's
@@ -910,9 +1139,22 @@ mind_data_back() {
   [ -z "${NAME:-}" ] || chown "$NAME:$NAME" "$aside" 2>/dev/null || true
   echo "install.sh: Nebulium Mind's data put back as it was before the upgrade; what the new version left is in $aside" >&2
 }
+# (#364) Instead of a rollback: the repaired program left as it is, running (started when it is down: the machine
+# started again since, say), the damaged one's copy gone.
+keep_repaired() {
+  ! marked || rm -rf "$ATTEMPT/app.prev" "$ATTEMPT/node.prev"
+  if { systemctl is-active --quiet "$UNIT" || systemctl start "$UNIT" >/dev/null 2>&1; } && home_ready; then
+    ROLLED_BACK=1; RESTORED=all
+    echo "    程序文件已修好，运行端正在运行；但安装的后续步骤没有完成，请再运行一次安装命令。" >&2
+    echo "    The program's files are repaired and the runtime is running, but a later step of the installation did not finish: run the install command again." >&2
+  else
+    RESTORED=partial; NOT_BACK=start
+    echo "install.sh: the program's files are repaired, but the home does not answer; see: journalctl -u $UNIT" >&2
+  fi
+}
 rollback() {
   { [ "$SWAPPED" -eq 1 ] || [ "${UNIT_PUT:-0}" -eq 1 ]; } && [ "$ROLLING" -eq 0 ] || return 0
-  ROLLING=1
+  ROLLING=1; [ "${KEPT:-0}" -eq 0 ] || { keep_repaired; return 0; }
   progress rollingBack
   local back=1 part
   # Stopped short of the stop, with nothing moved: the home runs on as it was; only a unit written for it goes back.
@@ -1007,14 +1249,14 @@ recover_attempts() {
 recover_attempt() {
   local one="$1" key value
   NEB_UPGRADE_ATTEMPT="$2"
-  EXISTING=0; WAS_ACTIVE=0; SAME=0; SWAPPED=0; STOP_ASKED=0; STOPPED=0; UNIT_PUT=0; STARTING=0
+  EXISTING=0; WAS_ACTIVE=0; SAME=0; SWAPPED=0; STOP_ASKED=0; STOPPED=0; UNIT_PUT=0; STARTING=0; KEPT=0
   while IFS='=' read -r key value; do
     [[ "$value" =~ ^[0-9]{1,16}$ ]] || continue
-    case "$key" in EXISTING|WAS_ACTIVE|SAME|SWAPPED|STOP_ASKED|STOPPED|UNIT_PUT|STARTING) printf -v "$key" '%s' "$value" ;; esac
+    case "$key" in EXISTING|WAS_ACTIVE|SAME|SWAPPED|STOP_ASKED|STOPPED|UNIT_PUT|STARTING|KEPT) printf -v "$key" '%s' "$value" ;; esac
   done < "$one/state"
   [ "$EXISTING" -eq 1 ] || return 0
   ATTEMPT="$one"; ROLLING=0; ROLLED_BACK=0; RESTORED=untouched; NOT_BACK=""; STEP=interrupted; PROBLEM=interrupted; ENDED=0
-  echo "install.sh: an upgrade of $NAME was cut off before its end; putting back what it changed" >&2
+  [ "$KEPT" -eq 1 ] || echo "install.sh: an upgrade of $NAME was cut off before its end; putting back what it changed" >&2
   rollback
   upgrade_result false
   release_hold
@@ -1030,7 +1272,8 @@ swap_in() {
     [ ! -e "$PREFIX/$part" ] || mv "$PREFIX/$part" "$ATTEMPT/$part.prev"
     mv "$ATTEMPT/$part.new" "$PREFIX/$part"
   done
-  cp "$SRC/VERSION" "$PREFIX/VERSION"
+  # (#358) The very bundle here (bundle_here), its home gone down since: the program is its own copy, VERSION the same file.
+  [ "$SRC/VERSION" -ef "$PREFIX/VERSION" ] || cp "$SRC/VERSION" "$PREFIX/VERSION"
 }
 # Ready means: this unit is running, and the program answering on the port is one of this unit's own processes (a minute
 # at most).
@@ -1122,6 +1365,9 @@ linked_again() {
   if [ "${SAME:-0}" -eq 1 ]; then
     if [ "$1" = direct ]; then echo "    这个版本已经装好并在运行，仍挂在你的账号下，网址 $2。App 会自己连上，不用重新配对。"; echo "    This version is already installed and running; still linked to your account at $2. The app reconnects by itself; no need to pair again."
     else echo "    这个版本已经装好并在运行，仍挂在你的账号下，经中继连接。App 会自己连上，不用重新配对。"; echo "    This version is already installed and running; still linked to your account, reached through the relay. The app reconnects by itself; no need to pair again."; fi
+  elif [ "${PROGRAM_SEEN:-}" = damaged ]; then
+    if [ "$1" = direct ]; then echo "    程序文件已修好，运行端已重新启动，仍挂在你的账号下，网址 $2。App 会自己连上，不用重新配对。"; echo "    The program's files are repaired and the runtime restarted; still linked to your account at $2. The app reconnects by itself; no need to pair again."
+    else echo "    程序文件已修好，运行端已重新启动，仍挂在你的账号下，经中继连接。App 会自己连上，不用重新配对。"; echo "    The program's files are repaired and the runtime restarted; still linked to your account, reached through the relay. The app reconnects by itself; no need to pair again."; fi
   elif version_older "${NEW_VERSION:-}" "${WAS_VERSION:-}"; then
     if [ "$1" = direct ]; then echo "    已换回 $NEW_VERSION（原来是 $WAS_VERSION），仍挂在你的账号下，网址 $2。App 会自己连上，不用重新配对。"; echo "    Went back to $NEW_VERSION (it was $WAS_VERSION); still linked to your account at $2. The app reconnects by itself; no need to pair again."
     else echo "    已换回 $NEW_VERSION（原来是 $WAS_VERSION），仍挂在你的账号下，经中继连接。App 会自己连上，不用重新配对。"; echo "    Went back to $NEW_VERSION (it was $WAS_VERSION); still linked to your account, reached through the relay. The app reconnects by itself; no need to pair again."; fi
@@ -1178,23 +1424,53 @@ progress() {
   { printf '{"stage":"%s"%s,"at":%s000}\n' "$1" "${2:+,\"progress\":$2}" "$(date +%s)" > "$file.tmp" \
     && chown "$NAME:$NAME" "$file.tmp" && chmod 600 "$file.tmp" && mv -f "$file.tmp" "$file"; } 2>/dev/null || rm -f "$file.tmp" 2>/dev/null || true
 }
-# A download into $2, its progress said each second when the address tells its size (curl's own exit status kept).
-download_with_progress() {
-  local url=$1 out=$2 total pid size
-  shift 2
-  total="$(curl -fsIL --connect-timeout 10 --max-time 15 "$url" 2>/dev/null | tr -d '\r' | awk 'tolower($1) == "content-length:" { n = $2 } END { print n }' || true)"
-  progress downloading
-  curl "$@" -o "$out" "$url" &
-  pid=$!
-  if [[ "$total" =~ ^[0-9]+$ ]] && [ "$total" -gt 0 ]; then
-    while kill -0 "$pid" 2>/dev/null; do
-      size="$(wc -c 2>/dev/null < "$out" | tr -d " " || true)"
-      progress downloading "$(awk -v s="${size:-0}" -v t="$total" 'BEGIN { p = s / t; if (p > 1) p = 1; printf "%.3f", p }')"
-      sleep 1
-    done
-  fi
-  wait "$pid"
+# (#358) The hash of the bundle the installed program came from, kept beside it with that bundle's installer's hash and its
+# VERSION: the release list naming that hash names a bundle of that very VERSION, so there is nothing to download to find
+# that out. Read only while VERSION here is still that one (a version put back, or put in by hand, is not vouched for), the
+# installer here is that one whole (running the command again is what puts a damaged one right), the home runs, and the
+# program is there.
+bundle_remember() { # never fails the installation
+  local file="$PREFIX/bundle.sha256" installer
+  # Nothing downloaded (bundle_here): what is kept stands.
+  [ "$SRC" != "$PREFIX" ] || return 0
+  rm -f "$file" 2>/dev/null || true
+  [ -n "$BUNDLE_SHA256" ] || return 0
+  installer="$(file_sha256 "$SRC/install.sh")"
+  { { printf '%s\n' "$BUNDLE_SHA256" "$installer"; cat "$SRC/VERSION"; } > "$file.tmp" && chmod 644 "$file.tmp" && mv -f "$file.tmp" "$file"; } 2>/dev/null || rm -f "$file.tmp" 2>/dev/null || true
 }
+bundle_here() { # version hash
+  local file="$PREFIX/bundle.sha256" installer
+  [ "$EXISTING" -eq 1 ] && [ -f "$file" ] && [ ! -L "$file" ] && [ -f "$PREFIX/VERSION" ] || return 1
+  [ "$(sed -n 1p "$file")" = "$2" ] && [ "$(sed -n 1p "$PREFIX/VERSION")" = "$1" ] && sed 1,2d "$file" | cmp -s - "$PREFIX/VERSION" || return 1
+  installer="$(file_sha256 "$PREFIX/install.sh")"
+  [ -n "$installer" ] && [ "$(sed -n 2p "$file")" = "$installer" ] || return 1
+  [ -f "$PREFIX/app/cli.js" ] && [ -x "$PREFIX/node/bin/node" ] || return 1
+  systemctl is-active --quiet "$UNIT" && program_whole
+}
+# (#361) Whether every file of app and node in $1 (a bundle unpacked, or the program here) is as the list that came with
+# them says (app/FILES.sha256, bundle-files.mjs; its own hash is VERSION's line "files"). Others beside them do not count,
+# and one of before there was a list is taken as it is.
+files_right() {
+  local listed
+  listed="$(sed -n 's/^files \([0-9a-f]\{64\}\)$/\1/p' "$1/VERSION" 2>/dev/null | head -n 1)"
+  [ -n "$listed" ] || return 0
+  [ "$(file_sha256 "$1/app/FILES.sha256")" = "$listed" ] && (cd "$1" && sha256sum -c app/FILES.sha256) >/dev/null 2>&1
+}
+# (#361) Whether the program here is whole, looked at once a run. The nightly upgrade does not look: not a reason to start
+# a home again at night.
+PROGRAM_SEEN=""
+program_whole() {
+  if [ -z "${PROGRAM_SEEN:-}" ]; then
+    PROGRAM_SEEN=whole
+    if [ "$NIGHTLY" -eq 0 ] && ! files_right "$PREFIX"; then
+      PROGRAM_SEEN=damaged
+      echo "    这台服务器上的程序文件有缺失或损坏，将换上一份完好的，并重新启动运行端；数据不受影响。"
+      echo "    Some of the program's files here are missing or damaged: a good copy replaces them and the runtime restarts; the data stays."
+    fi
+  fi
+  [ "$PROGRAM_SEEN" = whole ]
+}
+file_sha256() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1 || true; }
 # Before an upgrade takes its place (the home stopped, the old program still there): the data folder, as it is, in one
 # archive under $DATA/upgrade-snapshots (beside the data, never in it; --purge takes it with the rest), named by the
 # version it was and when. What can be fetched again is left out: the desktop images and other tools, the local vector
@@ -1297,15 +1573,20 @@ step download download_failed
 # rolled every upgrade back. Run from there, it downloads the current release as the public command does.
 PREFIX_REAL="$(cd "$PREFIX" 2>/dev/null && pwd -P || echo "$PREFIX")"
 HERE_REAL="$(cd "$HERE" 2>/dev/null && pwd -P || echo "$HERE")"
+# (#358) What the bundle was seen to hash to (bundle_remember); empty: not checked against any.
+BUNDLE_SHA256=""
 if [ -z "$BUNDLE" ] && [ -n "$HERE" ] && [ "$HERE_REAL" != "$PREFIX_REAL" ] && [ -f "$HERE/app/cli.js" ] && [ -x "$HERE/node/bin/node" ]; then
   SRC="$HERE"
 else
   WORK="$(mktemp -d)"
+  SRC=""
   if [ -z "$BUNDLE" ]; then
     # No bundle named: the current release. Which version it is and what each bundle hashes to comes from our site
     # (the list is three lines: "version X", "linux-x64 HASH", "linux-arm64 HASH"); the bundle itself from our
     # download host, and from GitHub when that cannot be reached. The hash is never taken from where the bundle is.
     command -v curl >/dev/null 2>&1 || die "curl is needed to download the bundle"
+    # --sha256 with no bundle: as before, always downloaded.
+    ASKED_SHA256="$SHA256"
     # An address that answers is not yet an address that has the thing (a site can answer every path with a page):
     # a list counts when it reads as one, a bundle when it hashes to what the list says. Otherwise the next source.
     read_list() {
@@ -1317,16 +1598,24 @@ else
     }
     fetch_bundle() {
       download_with_progress "$1" "$WORK/bundle.tar.gz" -fL --retry 2 --connect-timeout 20 || return 1
-      progress verifying
-      echo "$SHA256  $WORK/bundle.tar.gz" | sha256sum -c - >/dev/null 2>&1
+      download_right "$1" "$WORK/bundle.tar.gz" -fL --retry 2 --connect-timeout 20
     }
     read_list "$RELEASE_LIST" || read_list "$RELEASE_LIST_FALLBACK" \
       || die "could not read the current release from $RELEASE_LIST or $RELEASE_LIST_FALLBACK; download a bundle yourself and pass --bundle FILE"
     FILE="nebulium-runtime-$LATEST-linux-$ARCH.tar.gz"
-    say "downloading Nebulium $LATEST"
-    fetch_bundle "$DOWNLOAD_BASE/$LATEST/$FILE" \
-      || { say "the main download address did not have it; trying GitHub"; fetch_bundle "$DOWNLOAD_FALLBACK/v$LATEST/$FILE"; } \
-      || die "the bundle could not be downloaded, or is not the one the release list names; download it yourself and pass --bundle FILE"
+    # (#358) The very bundle this running home came from: nothing to download. The rest goes on as when the same bundle
+    # is downloaded again (SAME below: the units are written again, and the home started again only if its own changed),
+    # with the program here as its source.
+    if [ -z "$ASKED_SHA256" ] && bundle_here "$LATEST" "$SHA256"; then
+      SRC="$PREFIX"
+      echo "    这台服务器上已经是当前版本 $LATEST，不用重新下载。"
+      echo "    This server already has the current version $LATEST: nothing to download."
+    else
+      say "downloading Nebulium $LATEST"
+      fetch_bundle "$DOWNLOAD_BASE/$LATEST/$FILE" \
+        || { say "the main download address did not have it; trying GitHub"; fetch_bundle "$DOWNLOAD_FALLBACK/v$LATEST/$FILE"; } \
+        || die "the bundle could not be downloaded, or is not the one the release list names; download it yourself and pass --bundle FILE"
+    fi
   elif [[ "$BUNDLE" =~ ^https:// ]]; then
     command -v curl >/dev/null 2>&1 || die "curl is needed to download the bundle"
     say "downloading $BUNDLE"
@@ -1336,25 +1625,37 @@ else
       SHA256="$(curl -fsL --retry 3 --connect-timeout 20 "$BUNDLE.sha256" | awk '{print $1}' || true)"
       [ -n "$SHA256" ] || die "no checksum for the bundle: pass --sha256, or publish <bundle>.sha256 beside it"
     fi
+    # Still wrong: said below, where every bundle is checked.
+    download_right "$BUNDLE" "$WORK/bundle.tar.gz" -fL --retry 3 --connect-timeout 20 || true
   else
     [[ "$BUNDLE" != http://* ]] || die "the bundle address must be https"
     [ -f "$BUNDLE" ] || die "no such bundle file: $BUNDLE"
     cp "$BUNDLE" "$WORK/bundle.tar.gz"
   fi
-  if [ -n "$SHA256" ]; then
-    progress verifying
-    [[ "$SHA256" =~ ^[0-9a-fA-F]{64}$ ]] || die "--sha256 takes 64 hex characters"
-    echo "$SHA256  $WORK/bundle.tar.gz" | sha256sum -c - >/dev/null 2>&1 || die "the bundle's checksum does not match"
+  if [ -z "$SRC" ]; then
+    if [ -n "$SHA256" ]; then
+      progress verifying
+      [[ "$SHA256" =~ ^[0-9a-fA-F]{64}$ ]] || die "--sha256 takes 64 hex characters"
+      echo "$SHA256  $WORK/bundle.tar.gz" | sha256sum -c - >/dev/null 2>&1 || die "the bundle's checksum does not match"
+      BUNDLE_SHA256="$(tr 'A-F' 'a-f' <<<"$SHA256")"
+    fi
+    mkdir "$WORK/unpacked"
+    # Nothing in the bundle may land outside its own folder, and nothing in it keeps an owner from the build machine.
+    if tar -tzf "$WORK/bundle.tar.gz" | grep -Eq '(^|/)\.\.(/|$)|^/'; then die "that file is not a Nebulium bundle"; fi
+    tar -xzf "$WORK/bundle.tar.gz" -C "$WORK/unpacked" --strip-components=1 --no-same-owner --no-same-permissions
+    SRC="$WORK/unpacked"
+    [ -f "$SRC/app/cli.js" ] && [ -x "$SRC/node/bin/node" ] || die "that file is not a Nebulium bundle"
   fi
-  mkdir "$WORK/unpacked"
-  # Nothing in the bundle may land outside its own folder, and nothing in it keeps an owner from the build machine.
-  if tar -tzf "$WORK/bundle.tar.gz" | grep -Eq '(^|/)\.\.(/|$)|^/'; then die "that file is not a Nebulium bundle"; fi
-  tar -xzf "$WORK/bundle.tar.gz" -C "$WORK/unpacked" --strip-components=1 --no-same-owner --no-same-permissions
-  SRC="$WORK/unpacked"
-  [ -f "$SRC/app/cli.js" ] && [ -x "$SRC/node/bin/node" ] || die "that file is not a Nebulium bundle"
 fi
 BUNDLE_TARGET="$(sed -n 3p "$SRC/VERSION" 2>/dev/null || true)"
 [ "$BUNDLE_TARGET" = "linux-$ARCH" ] || die "this bundle is for ${BUNDLE_TARGET:-another platform}; this server needs linux-$ARCH"
+# (#364) What is to go in place, before anything here is touched: one that lacks a file would only be found damaged the
+# next time. (The program here as its own source: looked at above, bundle_here.)
+if [ "$SRC" != "$PREFIX" ] && ! files_right "$SRC"; then
+  echo "    这份安装包不完整或已损坏，没有安装；这台服务器上已有的程序没有改动。请重新下载安装包，再运行一次。" >&2
+  echo "    This bundle is incomplete or damaged and was not installed; the program already on this server is unchanged. Download the bundle again and run this once more." >&2
+  die "the bundle's files are not as its list says"
+fi
 "$SRC/node/bin/node" -e 'process.exit(0)' || die "the bundled Node does not run on this server (too old a system?)"
 
 # --- ports: free, or held by this very home (port_free_or_ours, above) ---
@@ -1436,17 +1737,10 @@ BROWSER_DIR="$PREFIX/browser"
 CHROME_HOME="$BROWSER_DIR/chrome-$CHROME_VERSION-$CHROME_PLATFORM"
 CHROME_BIN="$CHROME_HOME/chrome-$CHROME_PLATFORM/chrome"
 fetch_chrome() {
-  local zip="$1" url
-  for url in "$BROWSER_MIRROR/chrome-for-testing/$CHROME_VERSION/$CHROME_PLATFORM/chrome-$CHROME_PLATFORM.zip" \
-             "https://cdn.npmmirror.com/binaries/chrome-for-testing/$CHROME_VERSION/$CHROME_PLATFORM/chrome-$CHROME_PLATFORM.zip" \
-             "https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/$CHROME_PLATFORM/chrome-$CHROME_PLATFORM.zip"; do
-    rm -f "$zip"
-    # A source slower than 50 kB/s for a minute is given up for the next one.
-    curl -fsSL --retry 2 --connect-timeout 20 --speed-limit 51200 --speed-time 60 -o "$zip" "$url" 2>/dev/null || continue
-    [ "$(stat -c %s "$zip" 2>/dev/null)" = "$CHROME_BYTES" ] || continue
-    echo "$CHROME_SHA  $zip" | sha256sum -c - >/dev/null 2>&1 && return 0
-  done
-  return 1
+  local zip="$1" file="$CHROME_VERSION/$CHROME_PLATFORM/chrome-$CHROME_PLATFORM.zip"
+  fetch_pinned "$zip" "$CHROME_BYTES" "$CHROME_SHA" "$BROWSER_MIRROR/chrome-for-testing/$file" \
+    "https://cdn.npmmirror.com/binaries/chrome-for-testing/$file" \
+    "https://storage.googleapis.com/chrome-for-testing-public/$file"
 }
 browser_chrome() {
   if [ -x "$CHROME_BIN" ] && [ "$(cat "$CHROME_HOME/.sha256" 2>/dev/null)" = "$CHROME_SHA" ]; then return 0; fi
@@ -1561,10 +1855,11 @@ if systemctl is-active --quiet "$UNIT" || [ "$(systemctl show -p ActiveState --v
 # running home is left alone, so a phone pairing with it is not cut off. What is missing is still put in place, the
 # unit is written again, and the home is started again only if its unit changed. A claim given again reaches the
 # running home through its claim file (nebulium/reach: it looks every few seconds and hands the app a new pairing).
+# (#361) A program here that is damaged is not the same: replaced, and the home started again, as an upgrade does.
 SAME=0
 WAS_VERSION=""; [ ! -f "$PREFIX/VERSION" ] || WAS_VERSION="$(sed -n 1p "$PREFIX/VERSION")"
 NEW_VERSION="$(sed -n 1p "$SRC/VERSION")"
-if [ "$EXISTING" -eq 1 ] && [ "$WAS_ACTIVE" -eq 1 ] && [ -d "$PREFIX/app" ] && [ -d "$PREFIX/node" ] && cmp -s "$SRC/VERSION" "$PREFIX/VERSION"; then
+if [ "$EXISTING" -eq 1 ] && [ "$WAS_ACTIVE" -eq 1 ] && cmp -s "$SRC/VERSION" "$PREFIX/VERSION" && program_whole && [ -d "$PREFIX/app" ] && [ -d "$PREFIX/node" ]; then
   SAME=1
   rm -rf "$ATTEMPT/app.new" "$ATTEMPT/node.new"
 fi
@@ -1783,6 +2078,10 @@ if [ "$READY" -ne 1 ]; then
   journalctl -u "$UNIT" -n 30 --no-pager >&2 || true
   exit 1
 fi
+if [ "$EXISTING" -eq 1 ] && [ "$SAME" -eq 0 ] && cmp -s "$ATTEMPT/VERSION.prev" "$PREFIX/VERSION"; then
+  # Not written down (the disk full): a run cut off after this is put back as any other, from a copy that must be whole.
+  KEPT=1; ! marked || rm -rf "$ATTEMPT/app.prev" "$ATTEMPT/node.prev"
+fi
 
 if [ "$SANDBOX" -eq 1 ]; then
   # The server says in its log whether the sandbox came up (check_sandbox, above).
@@ -1808,6 +2107,7 @@ exec $PREFIX/cli pair "\$@"
 PAIRCMD
 chmod 755 "$PREFIX/cli" "$PREFIX/pair"
 put_installer "$SRC/install.sh" "$PREFIX/install.sh"
+bundle_remember
 # The new version runs: the installation stands, and the copy kept for a failed start is no longer needed.
 SWAPPED=0
 UNIT_PUT=0
