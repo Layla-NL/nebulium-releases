@@ -1697,6 +1697,9 @@ DESKTOP=$DESKTOP
 MANIFESTFILE
 
 say "writing $UNIT_FILE"
+# (#286) When one process of the service is killed for memory (a browser goes first, server/oom-score.ts) the home goes on:
+# systemd's default stops the whole service. No MemoryMax or MemoryHigh: the home's own guard (server/engine-memory.ts)
+# watches the whole machine's memory, and a cap below it would have the kernel kill before the guard acts.
 cat > "$ATTEMPT/unit.new" <<UNITFILE
 [Unit]
 Description=Nebulium home ($NAME, port $PORT)
@@ -1728,6 +1731,7 @@ EnvironmentFile=-$ENV_DIR/runtime.env
 ExecStart=$PREFIX/node/bin/node $PREFIX/app/cli.js $SERVE_ARGS
 Restart=on-failure
 RestartSec=5
+OOMPolicy=continue
 UMask=0077
 $CAPS
 
