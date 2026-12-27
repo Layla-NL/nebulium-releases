@@ -101,6 +101,34 @@ contributors, used under the Apache License, Version 2.0
 (third_party/vexa/LICENSE). The adapted parts were rewritten in our own code;
 no Vexa file is included unmodified.
 
+The names of Qwen Code's model routes (server/drivers/acp/qwen.ts) are made as
+Qwen Code makes them, adapted from its acpModelUtils.ts,
+https://github.com/QwenLM/qwen-code, Copyright 2025 Qwen Team, used under the
+Apache License, Version 2.0 (third_party/qwen-code/LICENSE). Modified: written
+for the settings file, with the refusal in our own words.
+
+The fuzzy match of the memory's search (nebulium/mind/memory/core/Fuzz.ts, from
+Nebulium Mind) is ported to TypeScript from RapidFuzz's partial_ratio,
+https://github.com/rapidfuzz/RapidFuzz, Copyright (c) 2020-present Max Bachmann
+and Copyright (c) 2011 Adam Cohen, used under the MIT License
+(third_party/rapidfuzz/LICENSE).
+
+The review of a bot's skills after a reply (server/skill-review.ts) takes its
+instructions, much of them word for word, from Hermes Agent's background review
+(agent/background_review.py), and the group chat's holds and silent replies
+(server/room-holds.ts and server/room-reply.ts) adapt the code of its desktop
+group chat (apps/desktop/src/plugins/hermes-bots),
+https://github.com/NousResearch/hermes-agent, Copyright (c) 2025 Nous Research,
+used under the MIT License (third_party/hermes-agent/LICENSE).
+
+The browser panel of the web UI (src/components/browser/ and
+src/lib/browser-address.ts, browser-pip.ts and browser-stream-client.ts) and the
+address ranges of electron/egress-addresses.mjs adapt T3 Code's browser preview
+and its public-only proxy, and the provider layer (server/contracts.ts,
+shared/runtime-events.ts, server/harness/bus.ts and server/harness/registry.ts)
+keeps the names and shapes of T3 Code's provider contracts, Copyright 2026 T3
+Tools Inc., used under the MIT License (third_party/t3-code/LICENSE).
+
 --------------------------------------------------------------------------
 
 Nebulium runtime is based on OpenMausBot v0.1.152 (commit
