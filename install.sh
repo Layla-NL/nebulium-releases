@@ -95,10 +95,13 @@ NIGHTLY=0
 [ "${NEB_UPGRADE_NIGHTLY:-}" != 1 ] || NIGHTLY=1
 HOLD_MARGIN_S=300
 HOLD_BACK_S=180
-HOLD_RENEW_S=600
+HOLD_RENEW_S=720
 HOLD_WAIT_S=600
 # (round 15) A rollback's wait for a call: well inside its unit's TimeoutStopSec=15min (runtime-care.ts), so --recover ends.
 ROLLBACK_WAIT_S=600
+# How long a new version may take to answer: under the hold put on calls just before its start (HOLD_RENEW_S), with what a
+# rollback needs of it left over (HOLD_BACK_S).
+START_WAIT_S=480
 HOLD_FILE=""
 HOLD_ASK=""
 UPTIME_FILE=/proc/uptime
@@ -1275,19 +1278,25 @@ swap_in() {
   # (#358) The very bundle here (bundle_here), its home gone down since: the program is its own copy, VERSION the same file.
   [ "$SRC/VERSION" -ef "$PREFIX/VERSION" ] || cp "$SRC/VERSION" "$PREFIX/VERSION"
 }
-# Ready means: this unit is running, and the program answering on the port is one of this unit's own processes (a minute
-# at most).
+# Ready means: this unit is running, and the program answering on the port is one of this unit's own processes. Within
+# $1 seconds (a minute). The new version is given START_WAIT_S: a home used for long opens a large memory, or brings it
+# to the new version's shape, for longer than a minute, and one still at it is not a failed one to be put back.
 home_ready() {
-  local _
-  for _ in $(seq 1 60); do
+  local waited=0 last="" now
+  while :; do
     systemctl is-active --quiet "$UNIT" || return 1
     if port_free_or_ours "$PORT" && [ -n "$(ss -Hltn "sport = :$PORT" 2>/dev/null)" ] \
-       && "$PREFIX/node/bin/node" -e "fetch('http://127.0.0.1:$PORT/api/health').then(async r=>process.exit(r.ok&&(await r.json()).app==='openmausbot'?0:1),()=>process.exit(1))" 2>/dev/null; then
+       && "$PREFIX/node/bin/node" -e "fetch('http://127.0.0.1:$PORT/api/health',{signal:AbortSignal.timeout(5000)}).then(async r=>process.exit(r.ok&&(await r.json()).app==='openmausbot'?0:1),()=>process.exit(1))" 2>/dev/null; then
       return 0
     fi
+    # The time since the look before: ten seconds at most (a machine that stood still is not a home that failed), and
+    # one where the clock cannot be read.
+    if ! now="$(up_ms)"; then waited=$((waited + 1000)); now=""
+    elif [ -n "$last" ]; then waited=$((waited + (now - last > 10000 ? 10000 : now - last))); fi
+    last="$now"
+    [ "$waited" -lt $((${1:-60} * 1000)) ] || return 1
     sleep 1
   done
-  return 1
 }
 # Whether port $1 is free, or held by this very home's own processes (its unit's group).
 unit_pids() { systemctl show -p ControlGroup --value "$UNIT" 2>/dev/null | { read -r group; [ -n "$group" ] && cat "$CGROUP_ROOT$group/cgroup.procs" 2>/dev/null || true; }; }
@@ -2072,7 +2081,7 @@ fi
 
 say "waiting for the home to answer"
 READY=0
-! home_ready || READY=1
+! home_ready "$START_WAIT_S" || READY=1
 if [ "$READY" -ne 1 ]; then
   echo "install.sh: the home did not start. Its last lines:" >&2
   journalctl -u "$UNIT" -n 30 --no-pager >&2 || true
