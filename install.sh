@@ -1127,9 +1127,13 @@ KEPT=0
 MIND_FILES="inner.db inner.db-wal inner.db-shm memory.db memory.db-wal memory.db-shm transcript.db transcript.db-wal transcript.db-shm"
 MIND_FILES="$MIND_FILES mind-forget-pending.json mind-forget-agents-pending.json mind-retry.json mind-resend.json"
 mind_data_back() {
-  local neb="$1" began="$2" made aside stage name
+  local neb="$1" began="$2" since made aside stage name
   [ -f "$began" ] && [ -d "$neb/mind-backups" ] || return 0
-  made="$(find "$neb/mind-backups" -mindepth 1 -maxdepth 1 -type d -newer "$began" ! -name 'rolled-back-*' ! -name '.*' 2>/dev/null | sort | head -n 1)"
+  # (#504) By the time in its name (UTC; the earliest since the upgrade began is the copy from before it), not by its
+  # folder's: an old one something opened or took a file from since would pass for it.
+  since="$(date -u -r "$began" +%Y%m%d-%H%M%S 2>/dev/null || date -u -r "$(stat -f %m "$began")" +%Y%m%d-%H%M%S)" || return 1
+  made="$(find "$neb/mind-backups" -mindepth 1 -maxdepth 1 -type d -name '*-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]' ! -name 'rolled-back-*' ! -name '.*' 2>/dev/null \
+    | awk -v since="$since" '{ at = substr($0, length($0) - 14); if (at >= since) print at, $0 }' | sort | head -n 1 | cut -d' ' -f2-)"
   [ -n "$made" ] || return 0
   aside="$neb/mind-backups/rolled-back-$(date -u +%Y%m%d-%H%M%S)"
   stage="$neb/mind-backups/.putting-back"
