@@ -1487,10 +1487,12 @@ file_sha256() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1 || true; }
 # Before an upgrade takes its place (the home stopped, the old program still there): the data folder, as it is, in one
 # archive under $DATA/upgrade-snapshots (beside the data, never in it; --purge takes it with the rest), named by the
 # version it was and when. What can be fetched again is left out: the desktop images and other tools, the local vector
-# model, caches. The two newest are kept. Never stops the upgrade: with too little room, or a failure making it, the
+# model, caches. So are Mind's own copies of its data from earlier upgrades: a copy of copies (a tester's home, 12-30:
+# 4.2 GB of its 7.4, and the home stopped 3 minutes for it). Lightly compressed, for the home is stopped while it is made.
+# The two newest are kept. Never stops the upgrade: with too little room, or a failure making it, the
 # upgrade goes on and says so. A fresh installation has nothing to keep; the very version run again is not upgraded.
 SNAPSHOT=""
-SNAPSHOT_EXCLUDE="tools models cache"
+SNAPSHOT_EXCLUDE="tools models cache nebulium/models nebulium/mind-backups"
 snapshot_data() {
   [ "$EXISTING" -eq 1 ] && [ -d "$DATA/data" ] || return 0
   local dir="$DATA/upgrade-snapshots" from stamp file need=0 free part kept
@@ -1510,8 +1512,9 @@ snapshot_data() {
     echo "    Warning: not enough disk space (about $(( (need + need / 5) / 1024 )) MB needed, $((free / 1024)) MB free): no copy of the data was made before this upgrade; it goes on."
     return 0
   fi
-  set -- ; for part in $SNAPSHOT_EXCLUDE; do set -- "$@" "--exclude=data/$part"; done
-  if tar -C "$DATA" "$@" -czf "$file.part" data 2>/dev/null && chmod 600 "$file.part" && mv -f "$file.part" "$file"; then
+  # Anchored: an Agent's own folder called data/cache, deeper down, is hers and is kept.
+  set -- --anchored; for part in $SNAPSHOT_EXCLUDE; do set -- "$@" "--exclude=data/$part"; done
+  if tar -C "$DATA" "$@" -cf - data 2>/dev/null | gzip -1 > "$file.part" 2>/dev/null && chmod 600 "$file.part" && mv -f "$file.part" "$file"; then
     SNAPSHOT="$file"
     # The two newest (this one among them); an interrupted one's leftovers go too.
     rm -f "$dir"/*.part
@@ -1522,7 +1525,8 @@ snapshot_data() {
     echo "      sudo systemctl stop $UNIT"
     echo "      sudo mv $DATA/data $DATA/data.before-restore"
     echo "      sudo tar -C $DATA -xzf $file"
-    echo "      sudo mv $DATA/data.before-restore/tools $DATA/data.before-restore/models $DATA/data/ 2>/dev/null"
+    echo "      sudo mv $DATA/data.before-restore/tools $DATA/data.before-restore/models $DATA/data/ 2>/dev/null || true"
+    echo "      sudo mv $DATA/data.before-restore/nebulium/models $DATA/data.before-restore/nebulium/mind-backups $DATA/data/nebulium/ 2>/dev/null || true"
     echo "      sudo systemctl start $UNIT"
   else
     rm -f "$file.part"
