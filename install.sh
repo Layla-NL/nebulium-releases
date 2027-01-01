@@ -1121,13 +1121,15 @@ KEPT=0
 # The new version's Mind may have opened them already and written them in a way the one put back cannot read (Mind 2.0's
 # transcript.db: data version 3, which a Mind before it refuses), and the home would run without its memory and inner
 # state. The new version copied them, before its Mind opened them, into mind-backups/<its Mind's version>-<time>/
-# (nebulium/mind-bridge/installed.ts prepareData); a copy made since this upgrade began ($2) is put back, and what was
+# (nebulium/mind-client/data.ts prepareData); a copy made since this upgrade began ($2) is put back, and what was
 # there is moved aside into mind-backups/rolled-back-<time>/, nothing deleted (mind-data.json too: the record of what was
 # backed up for that version, so the next upgrade backs up again). No such copy: its Mind never opened them.
 MIND_FILES="inner.db inner.db-wal inner.db-shm memory.db memory.db-wal memory.db-shm transcript.db transcript.db-wal transcript.db-shm"
-MIND_FILES="$MIND_FILES mind-forget-pending.json mind-forget-agents-pending.json mind-retry.json mind-resend.json"
+MIND_FILES="$MIND_FILES mind-forget-pending.json mind-forget-agents-pending.json mind-retry.json mind-resend.json mind-outbox.json"
+# What the home has told Mind once and for all (nebulium/mind-client): of the data put back it is told again.
+MIND_TOLD="mind-history-told.json mind-gone-told.json mind-kept-told.json"
 mind_data_back() {
-  local neb="$1" began="$2" since made aside stage name
+  local neb="$1" began="$2" since made aside stage name files folders="" one
   [ -f "$began" ] && [ -d "$neb/mind-backups" ] || return 0
   # (#504) By the time in its name (UTC; the earliest since the upgrade began is the copy from before it), not by its
   # folder's: an old one something opened or took a file from since would pass for it.
@@ -1135,15 +1137,35 @@ mind_data_back() {
   made="$(find "$neb/mind-backups" -mindepth 1 -maxdepth 1 -type d -name '*-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]' ! -name 'rolled-back-*' ! -name '.*' 2>/dev/null \
     | awk -v since="$since" '{ at = substr($0, length($0) - 14); if (at >= since) print at, $0 }' | sort | head -n 1 | cut -d' ' -f2-)"
   [ -n "$made" ] || return 0
+  files="$MIND_FILES"
+  # What the copy was made of, the paths of what was not there too (data.ts COPIED_LIST); an earlier one has no such list.
+  # A folder ends in "/": of it only what is missing is put back.
+  if [ -s "$made/files.txt" ]; then
+    files="$(grep -E '^[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)?$' "$made/files.txt" | tr '\n' ' ')"
+    folders="$(grep -E '^[A-Za-z0-9_-][A-Za-z0-9_.-]*/$' "$made/files.txt" | tr '\n' ' ')" || folders=""
+  fi
   aside="$neb/mind-backups/rolled-back-$(date -u +%Y%m%d-%H%M%S)"
   stage="$neb/mind-backups/.putting-back"
   rm -rf "$stage" && mkdir -p "$stage" "$aside" || return 1
-  for name in $MIND_FILES; do [ ! -e "$made/$name" ] || cp -p "$made/$name" "$stage/$name" || { rm -rf "$stage"; return 1; }; done
-  for name in $MIND_FILES mind-data.json; do [ ! -e "$neb/$name" ] || mv -f "$neb/$name" "$aside/$name" || return 1; done
-  for name in $MIND_FILES; do [ ! -e "$stage/$name" ] || mv -f "$stage/$name" "$neb/$name" || return 1; done
+  for name in $files; do
+    [ ! -e "$made/$name" ] || { mkdir -p "$(dirname "$stage/$name")" "$(dirname "$neb/$name")" && cp -p "$made/$name" "$stage/$name"; } || { rm -rf "$stage"; return 1; }
+  done
+  for name in $files $MIND_TOLD mind-data.json; do
+    # (A key made since stays: nothing makes the same one again.)
+    case "$name" in *.key) [ -e "$stage/$name" ] || continue ;; esac
+    [ ! -e "$neb/$name" ] || { mkdir -p "$(dirname "$aside/$name")" && mv -f "$neb/$name" "$aside/$name"; } || return 1
+  done
+  for name in $files; do [ ! -e "$stage/$name" ] || mv -f "$stage/$name" "$neb/$name" || return 1; done
+  for name in $folders; do
+    for one in "$made/$name"*; do
+      [ ! -f "$one" ] || [ -e "$neb/$name${one##*/}" ] || { mkdir -p "$neb/$name" && cp -p "$one" "$neb/$name"; } || return 1
+    done
+  done
   rm -rf "$stage"
   mv "$made" "$aside/" 2>/dev/null || true
   [ -z "${NAME:-}" ] || chown "$NAME:$NAME" "$aside" 2>/dev/null || true
+  # (A folder that had to be made again here is the home's, not root's.)
+  for name in $files $folders; do case "$name" in */*) [ -z "${NAME:-}" ] || [ ! -d "$neb/${name%/*}" ] || chown "$NAME:$NAME" "$neb/${name%/*}" || true ;; esac; done
   echo "install.sh: Nebulium Mind's data put back as it was before the upgrade; what the new version left is in $aside" >&2
 }
 # (#364) Instead of a rollback: the repaired program left as it is, running (started when it is down: the machine
@@ -1845,8 +1867,8 @@ cp -R "$SRC/app" "$ATTEMPT/app.new"
 cp -R "$SRC/node" "$ATTEMPT/node.new"
 chown -R root:root "$ATTEMPT/app.new" "$ATTEMPT/node.new"
 chmod -R go-w "$ATTEMPT/app.new" "$ATTEMPT/node.new"
-# Nebulium Mind installed apart from the runtime (nebulium/mind-bridge/installed.ts): the home itself puts a newer Mind
-# here, one folder per version, and loads it at its next start; kept across upgrades of the runtime.
+# Nebulium Mind installed apart from the runtime (nebulium/mind-client/installed.ts): the home itself puts a newer Mind
+# here, one folder per version, and changes to it; kept across upgrades of the runtime.
 install -d -o "$NAME" -g "$NAME" -m 755 "$PREFIX/mind"
 
 SERVE_ARGS="serve --port $PORT --data-dir $DATA/data --no-pair"
