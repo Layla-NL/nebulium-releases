@@ -107,8 +107,8 @@ https://github.com/QwenLM/qwen-code, Copyright 2025 Qwen Team, used under the
 Apache License, Version 2.0 (third_party/qwen-code/LICENSE). Modified: written
 for the settings file, with the refusal in our own words.
 
-The fuzzy match of the memory's search (nebulium/mind/memory/core/Fuzz.ts, from
-Nebulium Mind) is ported to TypeScript from RapidFuzz's partial_ratio,
+The fuzzy match of the memory's search (memory/core/Fuzz.ts of the
+Nebulium Mind package a release carries) is ported to TypeScript from RapidFuzz's partial_ratio,
 https://github.com/rapidfuzz/RapidFuzz, Copyright (c) 2020-present Max Bachmann
 and Copyright (c) 2011 Adam Cohen, used under the MIT License
 (third_party/rapidfuzz/LICENSE).
@@ -138,7 +138,7 @@ or endorsed by OpenMausBot or its contributors. The upstream `enterprise/`
 directory is not included. Files changed from upstream carry a
 "Modified by Nebulium" notice.
 
-The home's own vector model (nebulium/mind/memory/own/local/, from Nebulium Mind) is jina-embeddings-v2-base-zh,
+The home's own vector model (memory/own/local/ of the Nebulium Mind package a release carries) is jina-embeddings-v2-base-zh,
 Copyright Jina AI GmbH, used under the Apache License, Version 2.0, in the 8-bit ONNX
 export published as Xenova/jina-embeddings-v2-base-zh (Apache-2.0). Its files are not in
 this repository or the install bundle: a home downloads them unmodified from
